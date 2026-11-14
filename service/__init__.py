@@ -1,0 +1,1 @@
+"""Docling CPU document service."""

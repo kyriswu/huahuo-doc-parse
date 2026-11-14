@@ -1,0 +1,20 @@
+{
+  "service": "docling-cpu-service",
+  "docling_version": "2.80.0",
+  "source_models": "model-manifest.json",
+  "dependency_lock": "uv.lock",
+  "cpu_runtimes": {
+    "torch": "2.7.1+cpu",
+    "onnxruntime": "1.24.2",
+    "pypdfium2": "5.15.2"
+  },
+  "copied_xberg_module": {
+    "source": "../cpu/bridge/oss_resources.py",
+    "destination": "service/oss_resources.py",
+    "sha256": "833b6fefddf53399157f85a7599ab537d3ee13edd56043abc178f5cb5143ddab",
+    "deployment_commit": "7ffef9499b81f98c8191f430e4050f0495d2fd51",
+    "behavior": "Unchanged UUIDv5 mapping, acknowledged conditional uploads and durable manifest"
+  },
+  "xberg_repositories_modified": false,
+  "gpu_dependencies_required": false
+}

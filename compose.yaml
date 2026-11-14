@@ -1,0 +1,26 @@
+services:
+  docling-cpu:
+    image: docling-cpu:local
+    build: .
+    init: true
+    ports:
+      - "127.0.0.1:18127:8000"
+    environment:
+      DOCLING_WORKERS: "4"
+      DOCLING_THREADS: "2"
+      DOCLING_LAYOUT_BATCH_SIZE: "8"
+      DOCLING_CHUNK_PAGES: "16"
+      DOCLING_TABLE_MODE: fast
+      DOCLING_STORAGE: local
+      DOCLING_TEMP_DIR: /tmp/docling
+    volumes:
+      - docling-data:/data
+    # Optional tmpfs for temporary files. Retained uploads/receipts stay in /data.
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    cpus: 8
+    mem_limit: 14g
+    restart: unless-stopped
+
+volumes:
+  docling-data:

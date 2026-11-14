@@ -1,0 +1,9 @@
+# Code-only release on a previously verified, architecture-specific model image.
+# Supply a base whose image ID matches its recorded publication.
+ARG BASE_IMAGE=docling-cpu:local
+FROM ${BASE_IMAGE}
+ARG SERVICE_REVISION
+ARG SERVICE_VERSION=1.0.0-rc.5
+COPY service /app/service
+LABEL org.opencontainers.image.revision="${SERVICE_REVISION}" \
+      org.opencontainers.image.version="${SERVICE_VERSION}"

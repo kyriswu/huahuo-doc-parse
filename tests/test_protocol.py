@@ -1,0 +1,279 @@
+import asyncio
+import json
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from service.api import ConsumingResponse, create_app
+from service.config import Settings
+from service.pool import WorkerProcessExited
+
+CONTEXT = {"source_resource_id": "11111111-1111-4111-8111-111111111111",
+           "parse_run_id": "22222222-2222-4222-8222-222222222222"}
+
+
+class FakePool:
+    def __init__(self, settings):
+        self.settings = settings
+
+    async def start(self):
+        pass
+
+    async def close(self):
+        pass
+
+    def health(self):
+        return {"ready": True, "workers": [], "queued_chunks": 0}
+
+    async def execute(self, task, cancelled):
+        text = Path(task["path"]).read_text()
+        if text == "BLOCK":
+            await cancelled.wait()
+            raise asyncio.CancelledError
+        return {"pages": [{"page_number": 1, "content": text, "tables": [], "assets": []}],
+                "metrics": {"ocr_calls": 0, "ocr_regions": 0, "layout_pages": 0, "native_fast_pages": 1}}
+
+
+def settings_for(root, **values):
+    return Settings(data_dir=root / "data", temp_dir=root / "tmp", workers=1, threads=1,
+                    layout_batch_size=1, chunk_pages=1, warmup=False, callback_retry_delays=(.01, .01), **values)
+
+
+def payload(text="完整正文 ALPHA", **values):
+    return {"inputs": [{"text": text}], "file_contexts": [CONTEXT], **values}
+
+
+def wait_state(client, job, check=lambda value: value["result_state"] == "available"):
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        response = client.get("/jobs/" + job)
+        assert response.status_code == 200
+        value = response.json()
+        if check(value):
+            return value
+        time.sleep(.01)
+    raise AssertionError("Job state did not reach the expected condition")
+
+
+@pytest.fixture
+def client(tmp_path):
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=FakePool)) as value:
+        yield value
+
+
+def submit(client, body=None):
+    response = client.post("/extract-async", json=body or payload())
+    assert response.status_code == 202, response.text
+    return response.json()["job_id"]
+
+
+def test_sync_and_ordered_batch(client):
+    body = {"inputs": [{"text": "第一份"}, {"text": "second"}], "file_contexts": [CONTEXT, CONTEXT]}
+    response = client.post("/extract", json=body)
+    assert response.status_code == 200
+    value = response.json()
+    assert value["summary"] == {"inputs": 2, "results": 2, "errors": 0,
+                                "remote_urls": 0, "pages_crawled": 0, "documents_downloaded": 0}
+    assert [v["content"].strip() for v in value["results"]] == ["第一份", "second"]
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_status_and_head_do_not_consume_but_get_does(client):
+    job = submit(client)
+    state = wait_state(client, job)
+    assert "result" not in state
+    response = client.head(f"/jobs/{job}/result")
+    assert response.status_code == 200 and not response.content
+    assert client.get(f"/jobs/{job}").json()["result_state"] == "available"
+    response = client.get(f"/jobs/{job}/result")
+    assert response.json()["result"]["results"][0]["content"].strip() == "完整正文 ALPHA"
+    assert response.headers["cache-control"] == "no-store"
+    assert client.get(f"/jobs/{job}/result").status_code == 410
+    assert client.post(f"/jobs/{job}/ack").status_code == 200
+    assert client.post(f"/jobs/{job}/ack").json()["result_cleared"]
+
+
+def test_worker_exit_remains_an_actionable_file_error_and_other_inputs_survive(tmp_path):
+    class ExitingPool(FakePool):
+        async def execute(self, task, cancelled):
+            if Path(task["path"]).read_text() == "CRASH":
+                raise WorkerProcessExited(123, -11, task)
+            return await super().execute(task, cancelled)
+
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=ExitingPool)) as client:
+        body = {"inputs": [{"text": "CRASH"}, {"text": "Other input survives"}],
+                "file_contexts": [CONTEXT, CONTEXT]}
+        job = submit(client, body)
+        state = wait_state(client, job)
+        assert state["state"] == "completed"
+        response = client.get(f"/jobs/{job}/result")
+        assert response.status_code == 200
+        result = response.json()["result"]
+        assert result["summary"]["results"] == 1 and result["summary"]["errors"] == 1
+        assert result["results"][0]["input_index"] == 1
+        error = result["errors"][0]
+        assert error["error"] == "WorkerProcessExited" and error["input_index"] == 0
+        assert error["worker"] == {"worker_pid": 123, "exit_code": -11, "signal": "SIGSEGV",
+                                   "page_range": [1, 1], "job_id": job, "input_index": 0}
+        assert "CRASH" not in error["message"] and str(tmp_path) not in error["message"]
+        assert client.get(f"/jobs/{job}/result").status_code == 410
+
+
+def test_pending_result_ack_and_cancel(client):
+    job = submit(client, payload("BLOCK"))
+    wait_state(client, job, lambda value: value["state"] == "running")
+    assert client.get(f"/jobs/{job}/result").status_code == 409
+    assert client.post(f"/jobs/{job}/ack").status_code == 409
+    assert client.post(f"/jobs/{job}/cancel").status_code == 200
+    value = wait_state(client, job)
+    assert value["state"] == "cancelled"
+    assert client.get(f"/jobs/{job}/result").json()["result"]["errors"][0]["error"] == "Cancelled"
+
+
+@pytest.mark.parametrize("change", [
+    {"file_contexts": []}, {"file_contexts": [{**CONTEXT, "parse_run_id": "bad"}]},
+    {"config": {"device": "cuda"}}, {"config": {"ocr_enabled": "false"}},
+    {"config": {"table_mode": "light"}}, {"config": {"page_range": [2, 1]}},
+    {"inputs": [{"url": "http://localhost/private"}]},
+])
+def test_invalid_inputs_and_legacy_gpu_options_rejected(client, change):
+    response = client.post("/extract", json=payload(**change))
+    assert response.status_code == 400
+
+
+def test_sync_callback_is_rejected(client):
+    assert client.post("/extract", json=payload(callback_url="http://127.0.0.1:1")).status_code == 400
+
+
+def test_duplicate_multipart_metadata_rejected(client):
+    response = client.post("/extract", files=[("files", ("a.txt", b"alpha", "text/plain")),
+        ("file_contexts", (None, json.dumps([CONTEXT]))), ("file_contexts", (None, json.dumps([CONTEXT])))])
+    assert response.status_code == 400
+
+
+def test_multipart_context_order_and_actual_content(client):
+    second = {**CONTEXT, "source_resource_id": str(uuid.uuid4())}
+    response = client.post("/extract", files=[("files", ("a.txt", b"first", "text/plain")),
+        ("files", ("b.txt", "第二份".encode(), "text/plain"))],
+        data={"file_contexts": json.dumps([CONTEXT, second])})
+    assert response.status_code == 200
+    results = response.json()["results"]
+    assert [r["source_resource_id"] for r in results] == [CONTEXT["source_resource_id"], second["source_resource_id"]]
+    assert [r["content"].strip() for r in results] == ["first", "第二份"]
+
+
+def test_unconsumed_results_have_no_ttl_and_apply_backpressure(tmp_path):
+    with TestClient(create_app(settings_for(tmp_path, max_jobs=1, receipt_ttl_seconds=.1), pool_factory=FakePool)) as client:
+        job = submit(client)
+        wait_state(client, job)
+        time.sleep(.15)
+        assert client.get(f"/jobs/{job}").json()["result_state"] == "available"
+        assert client.post("/extract-async", json=payload()).status_code == 429
+        assert client.post(f"/jobs/{job}/ack").status_code == 200
+        other = submit(client)
+        assert other != job
+        time.sleep(.15)
+        assert client.get(f"/jobs/{job}").status_code == 404
+
+
+def test_request_size_limit(tmp_path):
+    with TestClient(create_app(settings_for(tmp_path, max_request_bytes=1024), pool_factory=FakePool)) as client:
+        assert client.post("/extract", json=payload("x" * 2000)).status_code == 413
+
+
+def test_local_resource_queries_validate_ids(client):
+    assert client.get("/parse-runs/bad/resources").status_code == 400
+    assert client.get("/parse-runs/" + CONTEXT["parse_run_id"] + "/resources").json()["uploaded_resources"] == []
+    assert client.get("/resources/../../etc/passwd").status_code == 404
+
+
+def test_openapi_contains_multipart_json_and_consumption_contract(client):
+    value = client.get("/openapi.json").json()
+    content = value["paths"]["/extract-async"]["post"]["requestBody"]["content"]
+    assert "files" in content["multipart/form-data"]["schema"]["properties"]
+    assert "callback_url" in content["multipart/form-data"]["schema"]["properties"]
+    assert content["application/json"]["schema"]["$ref"].endswith("JsonRequest")
+    assert "410" in value["paths"]["/jobs/{job_id}/result"]["get"]["responses"]
+    assert "ParseOptions" in value["components"]["schemas"]
+
+
+def test_failed_response_write_does_not_consume():
+    class Manager:
+        consumed = False
+
+        def consume(self, *_):
+            self.consumed = True
+
+    manager = Manager()
+    response = ConsumingResponse({"result": "full"}, manager, None)
+
+    async def send(_):
+        raise OSError("client disconnected")
+
+    with pytest.raises(OSError):
+        asyncio.run(response({"type": "http", "method": "GET"}, None, send))
+    assert not manager.consumed
+
+
+@pytest.fixture
+def receiver():
+    class Receiver(BaseHTTPRequestHandler):
+        messages = []
+        statuses = [204]
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers["Content-Length"]))
+            self.messages.append((body, dict(self.headers)))
+            status = self.statuses[min(len(self.messages) - 1, len(self.statuses) - 1)]
+            self.send_response(status)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *_):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Receiver)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield Receiver, f"http://127.0.0.1:{server.server_port}/callback"
+    server.shutdown()
+    server.server_close()
+    thread.join()
+
+
+def test_callback_retries_identical_full_batch_then_consumes(tmp_path, receiver):
+    handler, url = receiver
+    handler.statuses = [500, 204]
+    with TestClient(create_app(settings_for(tmp_path, callback_allowed_hosts="127.0.0.1"), pool_factory=FakePool)) as client:
+        job = submit(client, {"inputs": [{"text": "first"}, {"text": "second"}], "file_contexts": [CONTEXT, CONTEXT], "callback_url": url})
+        state = wait_state(client, job, lambda value: value["callback"]["state"] == "delivered")
+        assert state["result_state"] == "consumed" and state["callback"]["attempts"] == 2
+        assert len(handler.messages) == 2 and handler.messages[0][0] == handler.messages[1][0]
+        event = json.loads(handler.messages[0][0])
+        assert event["event"] == "extraction.completed" and event["result"]["summary"]["inputs"] == 2
+        assert [r["content"].strip() for r in event["result"]["results"]] == ["first", "second"]
+        assert handler.messages[0][1]["X-Xberg-Event-Id"] == event["event_id"]
+        assert client.get(f"/jobs/{job}/result").status_code == 410
+
+
+def test_failed_callback_retains_result_until_ack(tmp_path, receiver):
+    handler, url = receiver
+    handler.statuses = [503]
+    with TestClient(create_app(settings_for(tmp_path, callback_allowed_hosts="127.0.0.1"), pool_factory=FakePool)) as client:
+        job = submit(client, payload(callback_url=url))
+        state = wait_state(client, job, lambda value: value["callback"]["state"] == "failed")
+        assert len(handler.messages) == 3 and state["state"] == "completed" and state["result_state"] == "available"
+        assert client.post(f"/jobs/{job}/ack").json()["callback"]["state"] == "stopped"
+
+
+@pytest.mark.parametrize("url,allowed", [("http://127.0.0.1:1234/", ""),
+    ("http://169.254.169.254/latest/", "169.254.169.254"),
+    ("http://100.100.100.200/latest/", "100.100.100.200"), ("file:///etc/passwd", "")])
+def test_callback_destination_restrictions(tmp_path, url, allowed):
+    with TestClient(create_app(settings_for(tmp_path, callback_allowed_hosts=allowed), pool_factory=FakePool)) as client:
+        assert client.post("/extract-async", json=payload(callback_url=url)).status_code == 400
