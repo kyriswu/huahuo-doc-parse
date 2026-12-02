@@ -49,17 +49,11 @@ jobs:
       contents: read
       id-token: write
     env:
-      DOCLING_NODE01_PUBLISH_COMMAND_ID: ${{ vars.DOCLING_NODE01_PUBLISH_COMMAND_ID }}
+      DOCLING_NODE01_PUBLISH_COMMAND_ID: c-bj074uduepqeolc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check Node01 publish configuration
-        run: |
-          if [[ ! "$DOCLING_NODE01_PUBLISH_COMMAND_ID" =~ ^c-[a-zA-Z0-9]+$ ]]; then
-            echo '::error::Set DOCLING_NODE01_PUBLISH_COMMAND_ID to the fixed Docling Cloud Assistant command ID.'
-            exit 1
-          fi
       - uses: aliyun/setup-aliyun-cli-action@09a5f86915bb556e27bf050e9a5e339aeb073df5 # v1
         with:
           version: '3.5.3'
