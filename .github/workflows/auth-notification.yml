@@ -1,0 +1,24 @@
+name: Notify Auth elon
+
+on:
+  workflow_run:
+    workflows:
+      - Docling CPU
+    types: [completed]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  id-token: write
+
+jobs:
+  notify:
+    if: github.repository == 'kyriswu/huahuo-doc-parse' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      # Pin shared trusted code; never execute the triggering branch or artifacts.
+      - uses: kyriswu/huahuo-monitor/.github/actions/notify-auth@2508a019bbdcd5e9ab3d7454bd732187ea4a9cd7
+        with:
+          github-token: ${{ github.token }}
