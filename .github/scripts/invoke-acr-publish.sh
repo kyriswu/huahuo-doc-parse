@@ -45,7 +45,8 @@ while (( SECONDS < deadline )); do
       Success)
         digest=$(jq -er --arg sha "$sha" '
           select(.ExitCode == 0 and ((.Dropped // 0) == 0))
-          | .Output | fromjson
+          | .Output | split("\n") | map(try fromjson catch empty)
+          | select(length == 1) | first
           | select(.sha == $sha and .platforms == ["linux/amd64", "linux/arm64"])
           | .digest | select(type == "string" and test("^sha256:[0-9a-f]{64}$"))
         ' <<< "$item") || fail "Invalid image receipt for Node01 invocation $invoke_id"

@@ -47,8 +47,11 @@ DOCKER_CONFIG=$(mktemp -d)
 export DOCKER_CONFIG BUILDX_CONFIG=/root/.docker/buildx
 trap 'rm -rf -- "$DOCKER_CONFIG"' EXIT
 jq -n --arg host "$registry" '{auths: {($host): {}}}' > "$DOCKER_CONFIG/config.json"
-jq -jer '.AuthorizationToken | select(length > 0)' <<< "$auth" |
-  docker login "$registry" --username "$username" --password-stdin >/dev/null
+if ! jq -jer '.AuthorizationToken | select(length > 0)' <<< "$auth" |
+  docker login "$registry" --username "$username" --password-stdin >/dev/null 2>&1; then
+  printf 'Could not log in to the Docling ACR registry\n' >&2
+  exit 1
+fi
 unset auth username
 
 bash /opt/huahuo-doc-parse-publish/publish-acr-from-node01.sh "$sha" "$invoke_id"
