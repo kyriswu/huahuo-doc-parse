@@ -23,7 +23,11 @@ OCR 只处理实际图片边界，不因文字稀疏而自动扩大到整页；�
 
 完整步骤、配置、异步调用和重启说明见 **[部署与调用](docs/usage.zh-CN.md)**。
 
-已有 ACR 拉取权限的阿里云内网机器可使用已发布的多架构镜像：
+GitHub Actions 的 `Docling CPU` 工作流在 `main` 校验通过后调用 Node01，向
+FunASR 同账号的 ACR 发布 `linux/amd64` 和 `linux/arm64` 镜像。使用运行摘要中的
+`镜像地址@sha256:…` 部署。发布接入见 [Node01 镜像发布](docs/publish-acr.zh-CN.md)。
+
+历史 RC5 镜像的内网地址：
 
 ```bash
 docker pull huahuo-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com/ai_service/docling-cpu:1.0.0-rc.5-4d91d1e

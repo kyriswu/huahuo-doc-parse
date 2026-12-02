@@ -1,0 +1,75 @@
+name: Docling CPU
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate Docling CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@83679a892e2d95755f2dac6acb0bfd1e9ac5d548 # v6.1.0
+        with:
+          python-version: '3.11'
+      - name: Lint and test
+        run: |
+          python -m pip install uv==0.9.11
+          uv sync --frozen --python "$(command -v python)"
+          uv run --no-sync ruff check service tests scripts
+          uv run --no-sync pytest -q
+      - name: Check release scripts and Dockerfile
+        run: |
+          bash -n .github/scripts/invoke-acr-publish.sh
+          bash -n deploy/node01-publish-command.sh
+          bash -n deploy/publish-acr-from-node01.sh
+          docker buildx build --check --platform linux/amd64 .
+          docker buildx build --check --platform linux/arm64 .
+
+  publish:
+    name: Publish Docling CPU on Node01
+    needs: validate
+    if: github.repository == 'kyriswu/huahuo-doc-parse' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: huahuo-doc-parse-acr
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      DOCLING_NODE01_PUBLISH_COMMAND_ID: ${{ vars.DOCLING_NODE01_PUBLISH_COMMAND_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Node01 publish configuration
+        run: |
+          if [[ ! "$DOCLING_NODE01_PUBLISH_COMMAND_ID" =~ ^c-[a-zA-Z0-9]+$ ]]; then
+            echo '::error::Set DOCLING_NODE01_PUBLISH_COMMAND_ID to the fixed Docling Cloud Assistant command ID.'
+            exit 1
+          fi
+      - uses: aliyun/setup-aliyun-cli-action@09a5f86915bb556e27bf050e9a5e339aeb073df5 # v1
+        with:
+          version: '3.5.3'
+      - name: Obtain temporary Node01 release credentials
+        uses: aliyun/configure-aliyun-credentials-action@1e5248c8d5d93a8781ac344a68e19a43341e79e6 # v1.1.0
+        with:
+          oidc-provider-arn: acs:ram::1472289886746775:oidc-provider/github-actions
+          role-to-assume: acs:ram::1472289886746775:role/github-actions-release
+          audience: sts.aliyuncs.com
+          role-session-expiration: 5400
+          role-session-name: gha-docling-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Invoke the fixed Docling publish command
+        run: bash .github/scripts/invoke-acr-publish.sh
