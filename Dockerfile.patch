@@ -1,9 +1,13 @@
-# Code-only release on a previously verified, architecture-specific model image.
-# Supply a base whose image ID matches its recorded publication.
+# Code-only release on a previously verified model image with matching build inputs.
 ARG BASE_IMAGE=docling-cpu:local
 FROM ${BASE_IMAGE}
 ARG SERVICE_REVISION
 ARG SERVICE_VERSION=1.0.0-rc.5
+USER root
+RUN rm -rf /app/service /app/scripts
 COPY service /app/service
+COPY scripts /app/scripts
+RUN python scripts/prepare_models.py --verify
+USER 10001:10001
 LABEL org.opencontainers.image.revision="${SERVICE_REVISION}" \
       org.opencontainers.image.version="${SERVICE_VERSION}"

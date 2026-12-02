@@ -4,6 +4,8 @@
 
 镜像仓库为 `huahuoai-docker-hub-registry-vpc.cn-beijing.cr.aliyuncs.com/huahuo/huahuo-doc-parse`，与 FunASR 共用北京 ACR 实例 `cri-mh4e8xf8s1418j8u`。同一标签 `sha-<完整提交 SHA>-<云助手执行 ID>` 下有 `linux/amd64` 和 `linux/arm64`。工作流成功后，从运行摘要复制 `仓库@sha256:…` 作为部署配置里的 `DOCLING_IMAGE`。
 
+Dockerfile、依赖锁和模型清单与首个已核验镜像的源码一致时，Node01 复用该镜像的依赖和模型，只替换服务代码与脚本。构建输入有变化时，使用固定 digest 的 Python 基础镜像重新构建。模型缓存缺失时通过可达的镜像源下载，仍按原清单核验大小和 SHA-256。 [发布脚本](../deploy/publish-acr-from-node01.sh)
+
 ## 首次接入
 
 在 FunASR 所在的阿里云账号 `1472289886746775` 中配置以下资源。

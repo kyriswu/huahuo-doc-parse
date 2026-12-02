@@ -59,6 +59,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("models"))
     parser.add_argument("--manifest", type=Path, default=Path("model-manifest.json"))
     parser.add_argument("--reuse", type=Path, help="Optional existing artifact root; always verified")
+    parser.add_argument("--huggingface-mirror", action="store_true", help="Download Hugging Face files via hf-mirror.com")
     parser.add_argument("--verify", action="store_true")
     args = parser.parse_args()
     if args.verify:
@@ -76,7 +77,10 @@ def main():
                 shutil.copyfile(candidate, tmp)
             else:
                 print(f"Downloading {relative}", flush=True)
-                with urllib.request.urlopen(url, timeout=90) as response, tmp.open("wb") as stream:
+                download_url = url
+                if args.huggingface_mirror and url.startswith("https://huggingface.co/"):
+                    download_url = url.replace("https://huggingface.co/", "https://hf-mirror.com/", 1)
+                with urllib.request.urlopen(download_url, timeout=90) as response, tmp.open("wb") as stream:
                     shutil.copyfileobj(response, stream, 1024 * 1024)
             tmp.replace(path)
         record = {"path": relative, "url": url, "bytes": path.stat().st_size, "sha256": sha256(path)}
