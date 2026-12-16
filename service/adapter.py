@@ -281,7 +281,7 @@ class Adapter:
                 for number in range(start, end + 1):
                     try:
                         with closing(pdf[number - 1]) as page:
-                            text = native_page(page, lambda reason: rejections.update({number: reason}))
+                            text = native_page(page, lambda reason, page_number=number: rejections.update({page_number: reason}))
                             if text is not None:
                                 width, height = page.get_size()
                                 fast_pages[number] = (text, {"width": width, "height": height})
