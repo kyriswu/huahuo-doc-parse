@@ -91,6 +91,19 @@ def main():
         assert [p["page_number"] for p in value["pages"]] == [2]
         assert "Native ALPHA page 2" in value["content"] and "Native ALPHA page 1" not in value["content"]
         import pypdfium2 as pdfium
+        with pdfium.PdfDocument.new() as mixed_routes:
+            for name in ("native.pdf", "scanned.pdf", "table.pdf"):
+                with pdfium.PdfDocument(args.fixtures / name) as original:
+                    mixed_routes.import_pages(original, [0])
+            mixed_routes.new_page(612, 792).close()
+            mixed_routes.save(args.fixtures / "mixed-routes.pdf")
+        value = extract("mixed-routes.pdf", {"native_fast_path": True})
+        assert [p["page_number"] for p in value["pages"]] == [1, 2, 3, 4]
+        assert [p["route"] for p in value["pages"]] == ["native_rules", "docling", "docling", "docling"]
+        assert value["pages"][0]["dimensions"] == native["pages"][0]["dimensions"]
+        assert "BETA" in value["pages"][1]["content"] and value["pages"][1]["image_indices"]
+        assert value["pages"][2]["tables"][0]["cells"][1] == ["Apples", "12", "24"]
+        assert not value["pages"][3]["content"].strip()
         with pdfium.PdfDocument(args.fixtures / "native.pdf") as original:
             with pdfium.PdfDocument.new() as long_pdf:
                 for _ in range(20):
