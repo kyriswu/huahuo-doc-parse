@@ -4,7 +4,7 @@ from docling_core.types.doc import (
     ProvenanceItem, Size, TableCell, TableData,
 )
 
-from service.adapter import export_page_markdown
+from service.markdown import export_page_markdown, formula_warnings
 
 
 def provenance(page, text=""):
@@ -82,3 +82,34 @@ def test_empty_picture_does_not_create_a_fake_image_asset():
     doc = DoclingDocument(name="empty-picture")
     doc.add_picture()
     assert export_page_markdown(doc, 1) == ""
+
+
+def test_unresolved_formula_keeps_original_characters_in_place():
+    doc = DoclingDocument(name="formula")
+    doc.add_page(1, Size(width=600, height=800))
+    doc.add_text(label=DocItemLabel.TEXT, text="Before equation", prov=provenance(1))
+    doc.add_text(label=DocItemLabel.FORMULA, text="", orig="x² + y² < z²", prov=provenance(1))
+    doc.add_text(label=DocItemLabel.TEXT, text="After equation", prov=provenance(1))
+    before = doc.model_dump()
+
+    text = export_page_markdown(doc, 1)
+
+    assert text.index("Before equation") < text.index("x² + y² &lt; z²") < text.index("After equation")
+    assert "Unresolved formula" in text
+    assert "$" not in text
+    assert doc.model_dump() == before
+
+
+def test_formula_with_no_characters_is_visible_and_decoded_formula_is_preserved():
+    doc = DoclingDocument(name="decoded-and-absent")
+    doc.add_page(1, Size(width=600, height=800))
+    doc.add_page(2, Size(width=600, height=800))
+    doc.add_text(label=DocItemLabel.FORMULA, text=r"\frac{1}{2}", orig="1 2", prov=provenance(1))
+    doc.add_text(label=DocItemLabel.FORMULA, text="", orig="", prov=provenance(2))
+
+    assert export_page_markdown(doc, 1) == r"$$\frac{1}{2}$$"
+    assert "Unresolved formula" in export_page_markdown(doc, 2)
+    warnings = formula_warnings(doc, first_page=1)
+    assert list(warnings) == [2]
+    assert warnings[2][0]["code"] == "unresolved_formula"
+    assert warnings[2][0]["bbox"] == provenance(2).bbox.model_dump(mode="json")

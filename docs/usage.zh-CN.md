@@ -178,6 +178,8 @@ result.results[i].metadata.additional.metrics
 排队或未消费结果达到容量限制时返回 HTTP 429。结果未消费前无自动 TTL；消费
 回执默认保留 300 秒。
 
-`metrics.wall_seconds` 是单个输入的服务端墙钟时间；`metrics.seconds` 和阶段
-时间是并行页块累计时间，不能相加当成全文耗时。`ocr_calls` 是实际 OCR 调用数，
-图片 ok/empty/skipped 数量可能不同。OSS 回执是上传确认，独立下载校验属于另一步。
+`metrics.wall_seconds` 是单个输入的服务端墙钟时间。`parse_wall_seconds` 从文件处理开始计至最后一个页块返回，包含页块排队、解析和图片编码。`publish_wall_seconds` 记录结果图片的存储和组装时间，无图片资源时为 0。`metrics.seconds` 和 `pipeline_seconds` 为并行页块累计耗时。`ocr_calls` 记录实际 OCR 调用数。
+
+可通过请求配置 `{"native_fast_path":true}` 试用 PDF 原生文字快路径。它只处理能直接提取普通单栏文本的页面，其他页继续使用 Docling。选页和图片导出沿用同一个接口。
+
+当 Docling 定位到公式却无法生成表达式时，Markdown 会在原位置显示 `[Unresolved formula]` 和可用的原始字符，`processing_warnings` 提供页码和已有坐标。专用公式识别需要独立的模型，本服务仍将其列为能力缺口。

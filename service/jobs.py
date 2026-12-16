@@ -139,11 +139,13 @@ class JobManager:
                     bounds = next(iterator, None)
                     if bounds is not None:
                         pending.add(enqueue(bounds))
+            parse_wall_seconds = time.perf_counter() - began
             pages = sorted((p for output in outputs for p in output["pages"]), key=lambda p: p["page_number"])
             expected = list(range(first, last + 1)) if source["suffix"] == ".pdf" else None
             if expected is not None and [p["page_number"] for p in pages] != expected:
                 raise RuntimeError("Parsed page set does not match the requested range")
             uploaded, images, tables = [], [], []
+            publish_began = time.perf_counter()
             for page in pages:
                 page_images = []
                 assets = page.pop("assets")
@@ -155,6 +157,7 @@ class JobManager:
                     uploaded.append(receipt)
                 page["image_indices"] = page_images
                 tables.extend(page["tables"])
+            publish_wall_seconds = time.perf_counter() - publish_began if images else 0.0
             content = "\n\n".join(p["content"].strip() for p in pages).rstrip() + "\n"
             metric_keys = ("ocr_calls", "ocr_regions", "layout_pages", "native_fast_pages", "seconds")
             metrics = {key: sum(output["metrics"].get(key, 0) for output in outputs) for key in metric_keys}
@@ -165,6 +168,7 @@ class JobManager:
                                              for name in {k for o in outputs for k in o["metrics"].get("pipeline_seconds", {})}},
                            layout_batch_size=self.settings.layout_batch_size, table_mode=options.table_mode,
                            precision=self.settings.precision, wall_seconds=time.perf_counter() - began,
+                           parse_wall_seconds=parse_wall_seconds, publish_wall_seconds=publish_wall_seconds,
                            quantized=next((o["metrics"].get("quantized") for o in outputs if o["metrics"].get("quantized")), []))
             ocr_used = metrics["ocr_calls"] > 0
             method = "mixed" if ocr_used else "native"
