@@ -80,6 +80,10 @@ def test_sync_and_ordered_batch(client):
     assert value["summary"] == {"inputs": 2, "results": 2, "errors": 0,
                                 "remote_urls": 0, "pages_crawled": 0, "documents_downloaded": 0}
     assert [v["content"].strip() for v in value["results"]] == ["第一份", "second"]
+    for result in value["results"]:
+        metrics = result["metadata"]["additional"]["metrics"]
+        assert 0 < metrics["parse_wall_seconds"] <= metrics["wall_seconds"]
+        assert metrics["publish_wall_seconds"] == 0
     assert response.headers["cache-control"] == "no-store"
 
 

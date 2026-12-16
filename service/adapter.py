@@ -8,6 +8,7 @@ import re
 import resource
 import threading
 import time
+import unicodedata
 import uuid
 from contextlib import closing
 from pathlib import Path
@@ -77,29 +78,23 @@ def sparse_page_warning(page):
     return None
 
 
-def export_page_markdown(document, page_number):
-    """Keep recognized text nested in layout pictures without exporting crops."""
-    from docling_core.transforms.serializer.markdown import MarkdownDocSerializer, MarkdownParams
-    from docling_core.types.doc import ContentLayer
-
-    # The convenience exporter hides this option and defaults to skipping
-    # picture children, even when those children contain native headings/text.
-    return MarkdownDocSerializer(doc=document, params=MarkdownParams(
-        pages={page_number} if document.pages else None, layers=set(ContentLayer),
-        image_placeholder="", traverse_pictures=True)).serialize().text
-
-
 def native_page(page):
     """Conservative opt-in: plain single-column paragraphs only. No semantic guarantee."""
     import pypdfium2.raw as raw
-    objects = list(page.get_objects())
-    if any(obj.type != raw.FPDF_PAGEOBJ_TEXT for obj in objects):
+    if page.get_rotation() or raw.FPDFPage_GetAnnotCount(page) != 0:
         return None
+    for obj in page.get_objects():
+        if (obj.type != raw.FPDF_PAGEOBJ_TEXT or raw.FPDFPageObj_HasTransparency(obj)
+                or raw.FPDFTextObj_GetTextRenderMode(obj) != raw.FPDF_TEXTRENDERMODE_FILL):
+            return None
+        matrix = obj.get_matrix()
+        if matrix.a <= 0 or matrix.d <= 0 or abs(matrix.b) > 1e-6 or abs(matrix.c) > 1e-6:
+            return None
     textpage = page.get_textpage()
     try:
         count = textpage.count_rects()
         if not count:
-            return ""
+            return None
         rects = [textpage.get_rect(i) for i in range(count)]
         # Tables/columns often have two disjoint text boxes on the same baseline.
         rows = sorted(rects, key=lambda b: (-b[3], b[0]))
@@ -112,7 +107,15 @@ def native_page(page):
             return None
         if max(b[0] for b in rows) - min(b[0] for b in rows) > page.get_width() * .08:
             return None
-        return "\n\n".join(textpage.get_text_bounded(*b).strip() for b in rows).strip()
+        text = "\n\n".join(textpage.get_text_bounded(*b).strip() for b in rows).strip()
+        if not any(char.isalpha() for char in text):
+            return None
+        for char in text:
+            if char.isspace():
+                continue
+            if char in "\ufffd\u25a1$²³¹" or unicodedata.category(char) in {"Sm", "Cc", "Co"}:
+                return None
+        return text
     finally:
         textpage.close()
 
@@ -259,7 +262,6 @@ class Adapter:
             return {"pages": [{"page_number": 1, "content": text, "tables": [], "assets": []}],
                     "metrics": {"ocr_calls": 0, "ocr_regions": 0, "layout_pages": 0,
                                 "native_fast_pages": 1, "seconds": time.perf_counter() - began}}
-        self.configure(options)
         fast_pages, pdf = {}, None
         start, end = task["start"], task["end"]
         if suffix == ".pdf":
@@ -267,10 +269,15 @@ class Adapter:
         try:
             if pdf and options.native_fast_path:
                 for number in range(start, end + 1):
-                    with closing(pdf[number - 1]) as page:
-                        text = native_page(page)
-                    if text is not None:
-                        fast_pages[number] = text
+                    try:
+                        with closing(pdf[number - 1]) as page:
+                            text = native_page(page)
+                            if text is not None:
+                                width, height = page.get_size()
+                                fast_pages[number] = (text, {"width": width, "height": height})
+                    except pdfium.PdfiumError:
+                        # Let the regular backend handle or report the PDF error.
+                        continue
             pending = [n for n in range(start, end + 1) if n not in fast_pages]
             runs = []
             for number in pending:
@@ -280,6 +287,10 @@ class Adapter:
                     runs.append([number, number])
             if not pdf:
                 runs = [[start, end]]
+            if runs:
+                self.configure(options)
+            from .markdown import export_page_markdown, formula_warnings
+
             converted, timings = [], {}
             for first, last in runs:
                 kwargs = {"page_range": (first, last)} if pdf else {}
@@ -290,8 +301,9 @@ class Adapter:
                 for name, value in result.timings.items():
                     timings[name] = timings.get(name, 0) + value.total()
             pages = {}
-            for number, text in fast_pages.items():
-                pages[number] = {"page_number": number, "content": text, "tables": [], "assets": [], "route": "native_rules"}
+            for number, (text, dimensions) in fast_pages.items():
+                pages[number] = {"page_number": number, "content": text, "tables": [], "assets": [],
+                                 "route": "native_rules", "dimensions": dimensions}
             for result in converted:
                 document = result.document
                 filtered_watermarks = getattr(result.input._backend, "filtered_watermarks", {})
@@ -306,12 +318,14 @@ class Adapter:
                 page_numbers = list(document.pages) if pdf or suffix in (".pptx", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp") else [1]
                 if not page_numbers:
                     page_numbers = [1]
+                unresolved = formula_warnings(document, page_numbers[0])
                 for number in page_numbers:
                     content = export_page_markdown(document, number)
                     p = document.pages.get(number)
                     pages[number] = {"page_number": number, "content": content, "tables": [], "assets": [],
                                      "route": "docling", "dimensions": p.size.model_dump() if p else None,
-                                     "processing_warnings": [r for r in repairs if r["page_number"] == number]}
+                                     "processing_warnings": [r for r in repairs if r["page_number"] == number]
+                                     + unresolved.get(number, [])}
                     if filtered_watermarks.get(number):
                         pages[number]["processing_warnings"].append({"code": "repeated_watermark_filtered",
                             "page_number": number, "objects": filtered_watermarks[number]})
@@ -352,7 +366,7 @@ class Adapter:
                             ocr={"text": text, "status": "ok" if text else "empty" if options.ocr_enabled else "disabled"})
                         pages[number]["assets"].append(asset)
                         pages[number]["content"] += "\n\n" + asset["token"]
-            details = self.pipeline.ocr_model.details
+            details = self.pipeline.ocr_model.details if runs else {}
             for number, page_output in pages.items():
                 detail = details.get(number, {"regions": [], "skipped": [], "cells": []})
                 page_output["ocr"] = detail
@@ -400,7 +414,8 @@ class Adapter:
                 if pdf and (warning := sparse_page_warning(page)):
                     page.setdefault("processing_warnings", []).append(warning)
             return {"pages": [pages[n] for n in sorted(pages)], "metrics": {
-                "ocr_calls": self.pipeline.ocr_model.calls, "ocr_regions": sum(len(d["regions"]) for d in details.values()) + self.picture_regions,
+                "ocr_calls": self.pipeline.ocr_model.calls if runs else 0,
+                "ocr_regions": sum(len(d["regions"]) for d in details.values()) + (self.picture_regions if runs else 0),
                 "layout_pages": len(pages) - len(fast_pages) if pdf or suffix in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp") else 0,
                 "native_fast_pages": len(fast_pages), "seconds": time.perf_counter() - began,
                 "pipeline_seconds": timings, "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
