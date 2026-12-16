@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from service.api import ConsumingResponse, create_app
+from service.inputs import inspect_document
 from service.config import Settings
 from service.pool import WorkerProcessExited
 
@@ -85,6 +86,89 @@ def test_sync_and_ordered_batch(client):
         assert 0 < metrics["parse_wall_seconds"] <= metrics["wall_seconds"]
         assert metrics["publish_wall_seconds"] == 0
     assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("count", [25, 200, 201, 350, 2001])
+def test_pdf_dispatch_covers_the_whole_file_within_the_technical_limit(tmp_path, count):
+    import io
+    from contextlib import closing
+    import pypdfium2 as pdfium
+    from reportlab.pdfgen.canvas import Canvas
+
+    pdf = io.BytesIO()
+    canvas = Canvas(pdf)
+    for page in range(1, count + 1):
+        canvas.drawString(40, 750, f"sample-page-{page:04d}")
+        canvas.showPage()
+    canvas.save()
+    dispatched = []
+
+    class PagePool(FakePool):
+        async def execute(self, task, cancelled):
+            pages = []
+            with pdfium.PdfDocument(task["path"]) as document:
+                for number in range(task["start"], task["end"] + 1):
+                    dispatched.append(number)
+                    with closing(document[number - 1]) as page, closing(page.get_textpage()) as text:
+                        pages.append({"page_number": number, "content": text.get_text_range(), "tables": [], "assets": []})
+            return {"pages": pages, "metrics": {}}
+
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=PagePool)) as client:
+        files = {"files": ("sample.pdf", pdf.getvalue(), "application/pdf")}
+        form = {"file_contexts": json.dumps([CONTEXT])}
+        response = client.post("/extract", files=files, data=form)
+        if count > 2000:
+            assert response.status_code == 400
+            assert not dispatched
+            return
+        assert response.status_code == 200, response.text
+        result = response.json()["results"][0]
+        assert result["metadata"]["pages"] == {"total_count": count, "returned_count": count, "unit_type": "page"}
+        assert dispatched == list(range(1, count + 1))
+        assert f"sample-page-{count:04d}" in result["content"]
+
+
+@pytest.mark.parametrize("count", [25, 201])
+def test_presentation_covers_all_declared_slides_and_rejects_an_incomplete_result(tmp_path, count):
+    from zipfile import ZipFile
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    presentation = Presentation()
+    for index in range(1, count + 1):
+        slide = presentation.slides.add_slide(presentation.slide_layouts[6])
+        slide.shapes.add_textbox(Inches(1), Inches(1), Inches(2), Inches(1)).text = f"sample-slide-{index:04d}"
+    order = presentation.slides._sldIdLst
+    order.insert(0, order[-1])
+    full = tmp_path / "full.pptx"
+    presentation.save(full)
+    with ZipFile(full, "a") as archive:
+        archive.writestr("ppt/slides/slide9999.xml", archive.read("ppt/slides/slide1.xml"))
+    assert inspect_document(full, ".pptx", Settings()) == count
+
+    class SlidePool(FakePool):
+        async def execute(self, task, cancelled):
+            assert (task["start"], task["end"]) == (1, count)
+            return {"pages": [{"page_number": i, "content": slide.shapes[0].text, "tables": [], "assets": []}
+                              for i, slide in enumerate(Presentation(task["path"]).slides, 1)], "metrics": {}}
+
+    class MissingSlidePool(SlidePool):
+        async def execute(self, task, cancelled):
+            output = await super().execute(task, cancelled)
+            output["pages"].pop()
+            return output
+
+    files = {"files": ("full.pptx", full.read_bytes())}
+    form = {"file_contexts": json.dumps([CONTEXT])}
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=SlidePool)) as client:
+        result = client.post("/extract", files=files, data=form).json()["results"][0]
+        assert result["metadata"]["pages"]["returned_count"] == count
+        assert result["content"].split()[0] == f"sample-slide-{count:04d}"
+        assert result["content"].split()[-1] == f"sample-slide-{count - 1:04d}"
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=MissingSlidePool)) as client:
+        result = client.post("/extract", files=files, data=form).json()
+        assert result["summary"]["errors"] == 1
+        assert not result["results"]
 
 
 def test_status_and_head_do_not_consume_but_get_does(client):

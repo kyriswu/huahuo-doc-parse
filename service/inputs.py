@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import binascii
-import re
 import threading
 import uuid
 import zipfile
@@ -19,6 +18,7 @@ from starlette.datastructures import UploadFile
 from .adapter import MIMES
 from .callbacks import destination
 from .config import ParseOptions
+from .presentation import count_slides
 
 pdf_lock = threading.Lock()
 
@@ -63,7 +63,7 @@ def inspect_document(path, suffix, settings):
             infos = archive.infolist()
             if len(infos) > 100000 or sum(info.file_size for info in infos) > settings.max_request_bytes * 4:
                 raise ValueError("Office archive exceeds the expanded-size limit")
-            count = sum(bool(re.fullmatch(r"ppt/slides/slide[0-9]+\.xml", info.filename)) for info in infos) if suffix == ".pptx" else 1
+            count = count_slides(archive) if suffix == ".pptx" else 1
     elif suffix in {".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp"}:
         from PIL import Image
         with Image.open(path) as image:
@@ -152,7 +152,8 @@ async def parse_request(request, settings, directory, asynchronous):
         target = await destination(callback_url, settings) if callback_url is not None else None
         for source in files:
             try:
-                source["page_count"] = await asyncio.to_thread(inspect_document, Path(source["path"]), source["suffix"], settings)
+                source["page_count"] = await asyncio.to_thread(
+                    inspect_document, Path(source["path"]), source["suffix"], settings)
             except Exception:
                 raise ValueError("Input document cannot be opened or exceeds a format limit") from None
         return files, [context.model_dump(mode="json") for context in contexts], options, target
