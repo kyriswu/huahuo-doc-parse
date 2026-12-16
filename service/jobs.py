@@ -110,7 +110,7 @@ class JobManager:
             raise ValueError("page_range is supported only for PDF inputs")
         if last > total_pages:
             raise ValueError("page_range exceeds the input's page count")
-        ranges = [(a, min(last, a + self.settings.chunk_pages - 1)) for a in range(first, last + 1, self.settings.chunk_pages)] if source["suffix"] == ".pdf" else [(1, total_pages)]
+        ranges = [(a, min(last, a + self.settings.chunk_pages - 1)) for a in range(first, last + 1, self.settings.chunk_pages)] if source["suffix"] == ".pdf" else [(first, last)]
         pending, outputs = set(), []
         stop = asyncio.Event()
 
@@ -141,7 +141,8 @@ class JobManager:
                         pending.add(enqueue(bounds))
             parse_wall_seconds = time.perf_counter() - began
             pages = sorted((p for output in outputs for p in output["pages"]), key=lambda p: p["page_number"])
-            expected = list(range(first, last + 1)) if source["suffix"] == ".pdf" else None
+            require_page_set = source["suffix"] in {".pdf", ".pptx"}
+            expected = list(range(first, last + 1)) if require_page_set else None
             if expected is not None and [p["page_number"] for p in pages] != expected:
                 raise RuntimeError("Parsed page set does not match the requested range")
             uploaded, images, tables = [], [], []
@@ -158,7 +159,10 @@ class JobManager:
                 page["image_indices"] = page_images
                 tables.extend(page["tables"])
             publish_wall_seconds = time.perf_counter() - publish_began if images else 0.0
-            content = "\n\n".join(p["content"].strip() for p in pages).rstrip() + "\n"
+            if source["suffix"] in {".md", ".txt"}:
+                content = pages[0]["content"]
+            else:
+                content = "\n\n".join(p["content"].strip() for p in pages).rstrip() + "\n"
             metric_keys = ("ocr_calls", "ocr_regions", "layout_pages", "native_fast_pages", "seconds")
             metrics = {key: sum(output["metrics"].get(key, 0) for output in outputs) for key in metric_keys}
             metrics.update(chunks=len(outputs), workers=self.settings.workers, threads_per_worker=self.settings.threads,
