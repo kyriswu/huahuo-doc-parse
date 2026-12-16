@@ -1,10 +1,15 @@
+import io
+
+import pypdfium2 as pdfium
 import pytest
 from docling_core.types.doc import (
     BoundingBox, ContentLayer, CoordOrigin, DocItemLabel, DoclingDocument,
     ProvenanceItem, Size, TableCell, TableData,
 )
+from reportlab.pdfgen import canvas
 
 from service.markdown import export_page_markdown, formula_warnings
+from service.pdf_scripts import restored_pdf_scripts
 
 
 def provenance(page, text=""):
@@ -113,3 +118,40 @@ def test_formula_with_no_characters_is_visible_and_decoded_formula_is_preserved(
     assert list(warnings) == [2]
     assert warnings[2][0]["code"] == "unresolved_formula"
     assert warnings[2][0]["bbox"] == provenance(2).bbox.model_dump(mode="json")
+
+
+@pytest.mark.parametrize(("ordinate", "operator"), [(661, "^"), (641, "_")])
+def test_pdf_script_repair_uses_native_positions_and_preserves_a_normal_note(ordinate, operator):
+    output = io.BytesIO()
+    pdf = canvas.Canvas(output, pagesize=(600, 800))
+    pdf.setFont("Helvetica", 20)
+    pdf.drawString(190, 650, "x + y = z")
+    pdf.drawString(60, 700, "Read section")
+    pdf.setFont("Helvetica", 11)
+    pdf.drawString(201, ordinate, "2")
+    pdf.drawString(174, 711, "3")
+    pdf.showPage()
+    pdf.save()
+
+    doc = DoclingDocument(name="script-cells")
+    doc.add_page(1, Size(width=600, height=800))
+
+    def add(text, bounds):
+        left, bottom, right, top = bounds
+        prov = ProvenanceItem(page_no=1, charspan=(0, len(text)), bbox=BoundingBox(
+            l=left, b=bottom, r=right, t=top, coord_origin=CoordOrigin.BOTTOMLEFT))
+        return doc.add_text(label=DocItemLabel.TEXT, text=text, prov=prov)
+
+    equation = add("x + y = z", (189, 645, 279, 662))
+    detached = add("2", (200, ordinate, 208, ordinate + 8))
+    add("Read section", (59, 695, 174, 712))
+    note = add("3", (173, 711, 181, 720))
+    before = doc.model_dump()
+    with pdfium.PdfDocument(output.getvalue()) as source:
+        restored = restored_pdf_scripts(doc, source)
+    assert restored == {equation.self_ref: "$$x" + operator + "{2}+y=z$$", detached.self_ref: ""}
+    assert note.self_ref not in restored
+    markdown = export_page_markdown(doc, 1, restored)
+    assert "$$x" + operator + "{2}+y=z$$" in markdown
+    assert "Read section" in markdown and markdown.strip().endswith("3")
+    assert doc.model_dump() == before

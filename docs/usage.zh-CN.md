@@ -180,6 +180,10 @@ result.results[i].metadata.additional.metrics
 
 `metrics.wall_seconds` 是单个输入的服务端墙钟时间。`parse_wall_seconds` 从文件处理开始计至最后一个页块返回，包含页块排队、解析和图片编码。`publish_wall_seconds` 记录结果图片的存储和组装时间，无图片资源时为 0。`metrics.seconds` 和 `pipeline_seconds` 为并行页块累计耗时。`ocr_calls` 记录实际 OCR 调用数。
 
+`job_queue_seconds` 记录作业入队后等待执行的时间，`chunk_queue_max_seconds` 记录等待最久的页块。启用 PDF 原生分流时，慢路径页面带有 `native_rejection_reason`，请求级计数位于 `native_rejections`。`restored_pdf_formulas` 统计从原生字符坐标恢复的公式。
+
+`DOCLING_UPLOAD_CONCURRENCY` 限制同一服务的同时图片发布数，默认 4。Markdown 中的图片引用按原始页序组装。OSS 回执的上传耗时以每文件 `oss_upload_ms.p50` 和 `oss_upload_ms.p95` 报告，计入该对象的重试和已有对象校验。每份文件的阶段指标也会写入带作业 ID 的服务日志。`/ready` 的 Worker 条目包含进程架构 `architecture` 和 PyTorch 报告的 `cpu_capability`。
+
 可通过请求配置 `{"native_fast_path":true}` 试用 PDF 原生文字快路径。它只处理能直接提取普通单栏文本的页面，其他页继续使用 Docling。选页和图片导出沿用同一个接口。
 
 当 Docling 定位到公式却无法生成表达式时，Markdown 会在原位置显示 `[Unresolved formula]` 和可用的原始字符，`processing_warnings` 提供页码和已有坐标。专用公式识别需要独立的模型，本服务仍将其列为能力缺口。

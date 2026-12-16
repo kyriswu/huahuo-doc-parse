@@ -6,6 +6,7 @@ import faulthandler
 import logging
 import multiprocessing as mp
 import os
+import platform
 import signal
 import tempfile
 import time
@@ -73,6 +74,7 @@ def worker_main(connection, values, cpus):
         connection.send({"ready": True, "pid": os.getpid(), "threads": settings.threads,
             "inter_op_threads": torch.get_num_interop_threads(), "affinity": sorted(os.sched_getaffinity(0)),
             "warmup": settings.warmup, "load_seconds": time.monotonic() - began, "provider": "cpu",
+            "architecture": platform.machine(), "cpu_capability": torch.backends.cpu.get_cpu_capability(),
             "precision": settings.precision, "quantized": adapter.quantized,
             "versions": {p: version(p) for p in ("docling", "torch", "onnxruntime", "pypdfium2")}})
         while True:
@@ -114,6 +116,7 @@ class Work:
     task: dict
     future: asyncio.Future
     cancelled: asyncio.Event
+    enqueued_at: float
 
 
 class WorkerPool:
@@ -178,7 +181,7 @@ class WorkerPool:
         if self.stopping or cancelled.is_set():
             raise asyncio.CancelledError
         future = asyncio.get_running_loop().create_future()
-        work = Work(task, future, cancelled)
+        work = Work(task, future, cancelled, time.perf_counter())
         try:
             await self.queue.put(work)
             return await future
@@ -209,6 +212,7 @@ class WorkerPool:
                 slot = self.slots[index]
                 if not slot["ready"]:
                     await self._start(index)
+                queue_seconds = time.perf_counter() - work.enqueued_at
                 slot["connection"].send(work.task)
                 received = asyncio.create_task(asyncio.to_thread(slot["connection"].recv))
                 cancelled = asyncio.create_task(work.cancelled.wait())
@@ -226,6 +230,8 @@ class WorkerPool:
                     if "error" in message:
                         raise RuntimeError(message["message"])
                     output = orjson.loads(await asyncio.to_thread(Path(message["result_path"]).read_bytes))
+                    if "metrics" in output:
+                        output["metrics"]["queue_seconds"] = queue_seconds
                     if not work.future.done():
                         work.future.set_result(output)
             except asyncio.CancelledError:

@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 from types import SimpleNamespace
 
@@ -6,12 +7,44 @@ from docling_core.types.doc import BoundingBox, CoordOrigin
 from docling_core.types.doc.page import BoundingRectangle, TextCell
 
 from service.config import Settings
+from service.jobs import JobManager
 from service.ocr import RegionOcrModel
 from service.oss_resources import resource_uuid
 from service.storage import LocalStore, Publisher
 
 SOURCE = "11111111-1111-4111-8111-111111111111"
 RUN = "22222222-2222-4222-8222-222222222222"
+
+@pytest.mark.asyncio
+async def test_publishing_keeps_page_and_receipt_order_with_distinct_inflight_images():
+    first, second = asyncio.Event(), asyncio.Event()
+    seen = []
+
+    class Store:
+        async def publish(self, asset, context, name):
+            digest = asset["sha256"]
+            seen.append(digest)
+            if asset["token"] == "@a":
+                await second.wait()
+                first.set()
+            if digest == "b":
+                second.set()
+                assert not first.is_set()
+            if asset["token"] == "@c":
+                assert first.is_set()
+            return asset, {"sha256": digest}, f'<{asset["token"][1:]}>'
+
+    pages = [
+        {"content": "@a @b", "assets": [{"token": "@a", "sha256": "a"}, {"token": "@b", "sha256": "b"}]},
+        {"content": "@c", "assets": [{"token": "@c", "sha256": "a"}]},
+    ]
+    manager = JobManager(Settings(upload_concurrency=2), None, Store())
+    images, receipts = await asyncio.wait_for(manager._publish_pages(pages, {}, "fixture.pdf"), 1)
+    assert seen == ["a", "b", "a"]
+    assert [asset["token"] for asset in images] == ["@a", "@b", "@c"]
+    assert [receipt["sha256"] for receipt in receipts] == ["a", "b", "a"]
+    assert pages == [{"content": "<a> <b>", "image_indices": [0, 1]},
+                     {"content": "<c>", "image_indices": [2]}]
 
 
 def test_uuid_mapping_matches_xberg_rust_fixed_vector():
