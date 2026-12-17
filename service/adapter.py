@@ -331,13 +331,18 @@ class Adapter:
                         if count:
                             repairs.append({"code": "fast_table_column_alignment", "cells": count,
                                             "page_number": table.prov[0].page_no if table.prov else 1})
+                # The extraction protocol treats a workbook as one logical page,
+                # while Docling assigns each worksheet its own page provenance.
+                workbook = suffix == ".xlsx"
                 page_numbers = list(document.pages) if pdf or suffix in (".pptx", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp") else [1]
                 if not page_numbers:
                     page_numbers = [1]
                 unresolved = formula_warnings(document, page_numbers[0])
+                if workbook:
+                    unresolved = {1: [dict(warning, page_number=1) for warnings in unresolved.values() for warning in warnings]}
                 for number in page_numbers:
-                    content = export_page_markdown(document, number, restored)
-                    p = document.pages.get(number)
+                    content = export_page_markdown(document, None if workbook else number, restored)
+                    p = None if workbook else document.pages.get(number)
                     pages[number] = {"page_number": number, "content": content, "tables": [], "assets": [],
                                      "route": "docling", "dimensions": p.size.model_dump() if p else None,
                                      "processing_warnings": [r for r in repairs if r["page_number"] == number]
@@ -349,7 +354,7 @@ class Adapter:
                             "page_number": number, "objects": filtered_watermarks[number]})
                 for index, table in enumerate(document.tables):
                     from .tables import empty_table_warning, export_table
-                    number = table.prov[0].page_no if table.prov else page_numbers[0]
+                    number = table.prov[0].page_no if table.prov and not workbook else page_numbers[0]
                     output = export_table(table, number, index)
                     pages[number]["tables"].append(output)
                     warning = empty_table_warning(output)
@@ -362,7 +367,7 @@ class Adapter:
                         image = picture.get_image(document)
                         if image is None:
                             continue
-                        number = picture.prov[0].page_no if picture.prov else page_numbers[0]
+                        number = picture.prov[0].page_no if picture.prov and not workbook else page_numbers[0]
                         ocr = {"text": "", "status": "disabled"}
                         if options.ocr_enabled and suffix in (".docx", ".pptx", ".xlsx", ".html", ".htm"):
                             ocr = self.ocr_picture(image)

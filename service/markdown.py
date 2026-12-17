@@ -31,7 +31,7 @@ class FormulaTextSerializer(MarkdownTextSerializer):
 def export_page_markdown(document, page_number, restored=None):
     # Docling's default export skips children of pictures, including native text.
     return MarkdownDocSerializer(doc=document, text_serializer=FormulaTextSerializer(restored=restored or {}), params=MarkdownParams(
-        pages={page_number} if document.pages else None, layers=set(ContentLayer),
+        pages={page_number} if document.pages and page_number is not None else None, layers=set(ContentLayer),
         image_placeholder="", traverse_pictures=True)).serialize().text
 
 
