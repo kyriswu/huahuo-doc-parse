@@ -5,6 +5,7 @@ from html import escape
 from docling_core.transforms.serializer.common import create_ser_result
 from docling_core.transforms.serializer.markdown import MarkdownDocSerializer, MarkdownParams, MarkdownTextSerializer
 from docling_core.types.doc import ContentLayer, FormulaItem
+from pydantic import Field
 
 
 def unresolved_formula(item):
@@ -12,7 +13,11 @@ def unresolved_formula(item):
 
 
 class FormulaTextSerializer(MarkdownTextSerializer):
+    restored: dict[str, str] = Field(default_factory=dict)
+
     def serialize(self, *, item, **kwargs):
+        if item.self_ref in self.restored:
+            return create_ser_result(text=self.restored[item.self_ref], span_source=item)
         if not unresolved_formula(item):
             return super().serialize(item=item, **kwargs)
         original = escape(" ".join(item.orig.split()), quote=False)
@@ -23,9 +28,9 @@ class FormulaTextSerializer(MarkdownTextSerializer):
         return create_ser_result(text=text, span_source=item)
 
 
-def export_page_markdown(document, page_number):
+def export_page_markdown(document, page_number, restored=None):
     # Docling's default export skips children of pictures, including native text.
-    return MarkdownDocSerializer(doc=document, text_serializer=FormulaTextSerializer(), params=MarkdownParams(
+    return MarkdownDocSerializer(doc=document, text_serializer=FormulaTextSerializer(restored=restored or {}), params=MarkdownParams(
         pages={page_number} if document.pages else None, layers=set(ContentLayer),
         image_placeholder="", traverse_pictures=True)).serialize().text
 

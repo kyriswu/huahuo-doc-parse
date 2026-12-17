@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import shutil
 import time
 import uuid
+from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -16,6 +18,8 @@ from .adapter import MIMES
 from .callbacks import post_pinned
 from .config import ParseOptions
 from .pool import WorkerProcessExited
+
+log = logging.getLogger("uvicorn.error")
 
 
 def now():
@@ -40,6 +44,8 @@ class Job:
     state: str = "queued"
     result_state: str = "pending"
     created_at: str = field(default_factory=now)
+    queued_at: float = field(default_factory=time.perf_counter)
+    queue_seconds: float = 0.0
     updated_at: str = field(default_factory=now)
     consumed_at: float | None = None
     result: dict | None = None
@@ -101,6 +107,44 @@ class JobManager:
         self.prune()
         return self.jobs.get(key)
 
+    async def _publish_pages(self, pages, context, source_name):
+        images, uploaded = [], []
+        batch, digests = [], set()
+
+        async def flush():
+            # Drain uploads already started before cleaning up the job directory.
+            pending = asyncio.gather(*(self.publisher.publish(asset, context, source_name)
+                                       for _, asset in batch), return_exceptions=True)
+            try:
+                results = await asyncio.shield(pending)
+            except asyncio.CancelledError:
+                await pending
+                raise
+            for (page, asset), result in zip(batch, results, strict=True):
+                if isinstance(result, BaseException):
+                    raise result
+                image, receipt, tag = result
+                page["content"] = page["content"].replace(asset["token"], tag)
+                page["image_indices"].append(len(images))
+                images.append(image)
+                uploaded.append(receipt)
+            batch.clear()
+            digests.clear()
+
+        for page in pages:
+            page["image_indices"] = []
+            for asset in page.pop("assets"):
+                digest = asset["sha256"]
+                # An asset hash has one receipt row. Keep repeated occurrences
+                # ordered while publishing distinct resources in parallel.
+                if len(batch) == self.settings.upload_concurrency or digest in digests:
+                    await flush()
+                batch.append((page, asset))
+                digests.add(digest)
+        if batch:
+            await flush()
+        return images, uploaded
+
     async def _extract_file(self, job, source, context, index):
         began = time.perf_counter()
         options = job.options
@@ -145,26 +189,23 @@ class JobManager:
             expected = list(range(first, last + 1)) if require_page_set else None
             if expected is not None and [p["page_number"] for p in pages] != expected:
                 raise RuntimeError("Parsed page set does not match the requested range")
-            uploaded, images, tables = [], [], []
             publish_began = time.perf_counter()
-            for page in pages:
-                page_images = []
-                assets = page.pop("assets")
-                for asset in assets:
-                    image, receipt, tag = await self.publisher.publish(asset, context, source["name"])
-                    page["content"] = page["content"].replace(asset["token"], tag)
-                    page_images.append(len(images))
-                    images.append(image)
-                    uploaded.append(receipt)
-                page["image_indices"] = page_images
-                tables.extend(page["tables"])
+            images, uploaded = await self._publish_pages(pages, context, source["name"])
             publish_wall_seconds = time.perf_counter() - publish_began if images else 0.0
+            tables = [table for page in pages for table in page["tables"]]
             if source["suffix"] in {".md", ".txt"}:
                 content = pages[0]["content"]
             else:
                 content = "\n\n".join(p["content"].strip() for p in pages).rstrip() + "\n"
-            metric_keys = ("ocr_calls", "ocr_regions", "layout_pages", "native_fast_pages", "seconds")
+            metric_keys = ("ocr_calls", "ocr_regions", "layout_pages", "native_fast_pages", "restored_pdf_formulas", "seconds")
             metrics = {key: sum(output["metrics"].get(key, 0) for output in outputs) for key in metric_keys}
+            chunk_queues = [output["metrics"].get("queue_seconds", 0) for output in outputs]
+            rejections = Counter()
+            for output in outputs:
+                rejections.update(output["metrics"].get("native_rejections", {}))
+            upload_ms = sorted(receipt["upload_ms"] for receipt in uploaded if "upload_ms" in receipt)
+            upload_latency = ({f"p{percentile}": upload_ms[math.ceil(len(upload_ms) * percentile / 100) - 1]
+                               for percentile in (50, 95)} if upload_ms else {})
             metrics.update(chunks=len(outputs), workers=self.settings.workers, threads_per_worker=self.settings.threads,
                            worker_pids=sorted({o["metrics"]["worker_pid"] for o in outputs if "worker_pid" in o["metrics"]}),
                            peak_worker_rss_mib=max(o["metrics"].get("peak_rss_mib", 0) for o in outputs),
@@ -173,7 +214,11 @@ class JobManager:
                            layout_batch_size=self.settings.layout_batch_size, table_mode=options.table_mode,
                            precision=self.settings.precision, wall_seconds=time.perf_counter() - began,
                            parse_wall_seconds=parse_wall_seconds, publish_wall_seconds=publish_wall_seconds,
+                           job_queue_seconds=job.queue_seconds, chunk_queue_max_seconds=max(chunk_queues, default=0),
+                           native_rejections=dict(rejections), oss_upload_ms=upload_latency,
                            quantized=next((o["metrics"].get("quantized") for o in outputs if o["metrics"].get("quantized")), []))
+            log.info("Docling extraction finished job_id=%s input_index=%s pages=%s images=%s metrics=%s",
+                     job.id, index, len(pages), len(images), orjson.dumps(metrics).decode())
             ocr_used = metrics["ocr_calls"] > 0
             method = "mixed" if ocr_used else "native"
             return {"content": content, "mime_type": MIMES[source["suffix"]], "content_format": "kb-markdown-v1",
@@ -201,6 +246,7 @@ class JobManager:
             async with self.active:
                 if job.cancelled.is_set():
                     raise asyncio.CancelledError
+                job.queue_seconds = time.perf_counter() - job.queued_at
                 job.state, job.updated_at = "running", now()
 
                 async def one(index):

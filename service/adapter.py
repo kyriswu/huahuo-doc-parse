@@ -10,6 +10,7 @@ import threading
 import time
 import unicodedata
 import uuid
+from collections import Counter
 from contextlib import closing
 from pathlib import Path
 
@@ -78,43 +79,51 @@ def sparse_page_warning(page):
     return None
 
 
-def native_page(page):
+def native_page(page, record_rejection=None):
     """Conservative opt-in: plain single-column paragraphs only. No semantic guarantee."""
     import pypdfium2.raw as raw
-    if page.get_rotation() or raw.FPDFPage_GetAnnotCount(page) != 0:
-        return None
+    def reject(reason):
+        if record_rejection is not None:
+            record_rejection(reason)
+
+    if page.get_rotation():
+        return reject("rotation")
+    if raw.FPDFPage_GetAnnotCount(page) != 0:
+        return reject("annotation")
     for obj in page.get_objects():
-        if (obj.type != raw.FPDF_PAGEOBJ_TEXT or raw.FPDFPageObj_HasTransparency(obj)
-                or raw.FPDFTextObj_GetTextRenderMode(obj) != raw.FPDF_TEXTRENDERMODE_FILL):
-            return None
+        if obj.type != raw.FPDF_PAGEOBJ_TEXT:
+            return reject({raw.FPDF_PAGEOBJ_IMAGE: "image", raw.FPDF_PAGEOBJ_PATH: "drawing",
+                           raw.FPDF_PAGEOBJ_FORM: "form"}.get(obj.type, "other_object"))
+        if raw.FPDFPageObj_HasTransparency(obj) or raw.FPDFTextObj_GetTextRenderMode(obj) != raw.FPDF_TEXTRENDERMODE_FILL:
+            return reject("text_rendering")
         matrix = obj.get_matrix()
         if matrix.a <= 0 or matrix.d <= 0 or abs(matrix.b) > 1e-6 or abs(matrix.c) > 1e-6:
-            return None
+            return reject("transformed_text")
     textpage = page.get_textpage()
     try:
         count = textpage.count_rects()
         if not count:
-            return None
+            return reject("empty_text")
         rects = [textpage.get_rect(i) for i in range(count)]
         # Tables/columns often have two disjoint text boxes on the same baseline.
         rows = sorted(rects, key=lambda b: (-b[3], b[0]))
         for first, second in zip(rows, rows[1:], strict=False):
             if abs(first[3] - second[3]) < min(first[3] - first[1], second[3] - second[1]) * .5:
-                return None
+                return reject("shared_baseline")
         # Deliberately limit this path to uniform-font paragraphs with common left alignment.
         heights = [b[3] - b[1] for b in rows if b[3] > b[1]]
         if not heights or max(heights) > min(heights) * 1.25:
-            return None
+            return reject("mixed_line_heights")
         if max(b[0] for b in rows) - min(b[0] for b in rows) > page.get_width() * .08:
-            return None
+            return reject("alignment")
         text = "\n\n".join(textpage.get_text_bounded(*b).strip() for b in rows).strip()
         if not any(char.isalpha() for char in text):
-            return None
+            return reject("no_letters")
         for char in text:
             if char.isspace():
                 continue
             if char in "\ufffd\u25a1$²³¹" or unicodedata.category(char) in {"Sm", "Cc", "Co"}:
-                return None
+                return reject("special_glyph")
         return text
     finally:
         textpage.close()
@@ -263,6 +272,7 @@ class Adapter:
                     "metrics": {"ocr_calls": 0, "ocr_regions": 0, "layout_pages": 0,
                                 "native_fast_pages": 1, "seconds": time.perf_counter() - began}}
         fast_pages, pdf = {}, None
+        rejections = {}
         start, end = task["start"], task["end"]
         if suffix == ".pdf":
             pdf = pdfium.PdfDocument(path)
@@ -271,13 +281,13 @@ class Adapter:
                 for number in range(start, end + 1):
                     try:
                         with closing(pdf[number - 1]) as page:
-                            text = native_page(page)
+                            text = native_page(page, lambda reason, page_number=number: rejections.update({page_number: reason}))
                             if text is not None:
                                 width, height = page.get_size()
                                 fast_pages[number] = (text, {"width": width, "height": height})
                     except pdfium.PdfiumError:
                         # Let the regular backend handle or report the PDF error.
-                        continue
+                        rejections[number] = "inspection_failed"
             pending = [n for n in range(start, end + 1) if n not in fast_pages]
             runs = []
             for number in pending:
@@ -304,9 +314,15 @@ class Adapter:
             for number, (text, dimensions) in fast_pages.items():
                 pages[number] = {"page_number": number, "content": text, "tables": [], "assets": [],
                                  "route": "native_rules", "dimensions": dimensions}
+            restored_formulas = 0
             for result in converted:
                 document = result.document
                 filtered_watermarks = getattr(result.input._backend, "filtered_watermarks", {})
+                restored = {}
+                if pdf:
+                    from .pdf_scripts import restored_pdf_scripts
+                    restored = restored_pdf_scripts(document, pdf)
+                    restored_formulas += sum(bool(markdown) for markdown in restored.values())
                 repairs = []
                 if pdf and options.table_mode == "fast":
                     from .tables import align_rectangular_columns
@@ -320,12 +336,14 @@ class Adapter:
                     page_numbers = [1]
                 unresolved = formula_warnings(document, page_numbers[0])
                 for number in page_numbers:
-                    content = export_page_markdown(document, number)
+                    content = export_page_markdown(document, number, restored)
                     p = document.pages.get(number)
                     pages[number] = {"page_number": number, "content": content, "tables": [], "assets": [],
                                      "route": "docling", "dimensions": p.size.model_dump() if p else None,
                                      "processing_warnings": [r for r in repairs if r["page_number"] == number]
                                      + unresolved.get(number, [])}
+                    if number in rejections:
+                        pages[number]["native_rejection_reason"] = rejections[number]
                     if filtered_watermarks.get(number):
                         pages[number]["processing_warnings"].append({"code": "repeated_watermark_filtered",
                             "page_number": number, "objects": filtered_watermarks[number]})
@@ -417,7 +435,9 @@ class Adapter:
                 "ocr_calls": self.pipeline.ocr_model.calls if runs else 0,
                 "ocr_regions": sum(len(d["regions"]) for d in details.values()) + (self.picture_regions if runs else 0),
                 "layout_pages": len(pages) - len(fast_pages) if pdf or suffix in (".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp") else 0,
-                "native_fast_pages": len(fast_pages), "seconds": time.perf_counter() - began,
+                "native_fast_pages": len(fast_pages), "native_rejections": dict(Counter(rejections.values())),
+                "restored_pdf_formulas": restored_formulas,
+                "seconds": time.perf_counter() - began,
                 "pipeline_seconds": timings, "peak_rss_mib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024,
                 "precision": self.settings.precision, "quantized": self.quantized}}
         finally:
