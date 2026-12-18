@@ -12,6 +12,7 @@ from xml.sax.saxutils import quoteattr
 import orjson
 
 from .oss_resources import ResourceStore, resource_uuid
+from .errors import FileFailure, ResourceIdentityError
 
 
 class LocalStore:
@@ -28,12 +29,12 @@ class LocalStore:
         digest = hashlib.sha256(data).hexdigest()
         source, run, resource = (metadata[k] for k in ("source_resource_id", "parse_run_id", "resource_id"))
         if not data or digest != metadata["sha256"] or resource != resource_uuid(source, run, metadata["mime_type"], digest):
-            raise ValueError("Resource identity/content mismatch")
+            raise ResourceIdentityError("Resource identity/content mismatch")
         path = self.root / resource
         reused = path.exists()
         if reused:
             if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
-                raise ValueError("Stored resource content mismatch")
+                raise ResourceIdentityError("Stored resource content mismatch")
         else:
             tmp = self.root / (resource + "." + uuid.uuid4().hex + ".part")
             with tmp.open("wb") as stream:
@@ -80,9 +81,12 @@ class Publisher:
         metadata.update(source_resource_id=source, parse_run_id=run, resource_id=resource, original_name=original_name)
         async with self.slots:
             data = await asyncio.to_thread(Path(asset["path"]).read_bytes)
-            receipt = await asyncio.to_thread(self.store.upload, metadata, data)
+            try:
+                receipt = await asyncio.to_thread(self.store.upload, metadata, data)
+            except ResourceIdentityError as error:
+                raise FileFailure("RESOURCE_INTEGRITY_FAILED") from error
         if receipt["resource_id"] != resource or receipt["sha256"] != asset["sha256"]:
-            raise RuntimeError("Storage acknowledgment does not match the resource")
+            raise FileFailure("RESOURCE_INTEGRITY_FAILED")
         location = str(uuid.uuid5(uuid.UUID(source), f"docling-image:{asset['page_number']}:{asset['image_index']}:{asset['sha256']}"))
         text = asset["ocr_text"].replace("]]>", "]]]]><![CDATA[>")
         tag = (f"<KBIMAGE id={quoteattr(location)} page={quoteattr(str(asset['page_number']))} "

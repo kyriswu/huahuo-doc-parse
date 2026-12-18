@@ -16,6 +16,7 @@ from pathlib import Path
 
 
 from .config import ParseOptions, Settings
+from .errors import FileFailure
 
 MIMES = {".pdf": "application/pdf", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
          ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -266,7 +267,10 @@ class Adapter:
         options = ParseOptions.model_validate(task["options"])
         suffix = path.suffix.lower()
         if suffix in (".txt", ".md"):
-            text = path.read_text(encoding="utf-8-sig")
+            try:
+                text = path.read_text(encoding="utf-8-sig")
+            except UnicodeDecodeError:
+                raise FileFailure("INPUT_INVALID") from None
             text = re.sub(r"<(/?KB(?:IMAGE|FORMULA)\b)", r"&lt;\1", text, flags=re.I)
             return {"pages": [{"page_number": 1, "content": text, "tables": [], "assets": []}],
                     "metrics": {"ocr_calls": 0, "ocr_regions": 0, "layout_pages": 0,

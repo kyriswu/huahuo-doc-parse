@@ -17,6 +17,7 @@ from pathlib import Path
 import orjson
 
 from .config import Settings
+from .errors import FileFailure, conversion_failure
 
 log = logging.getLogger(__name__)
 
@@ -39,7 +40,8 @@ class WorkerProcessExited(RuntimeError):
 
     def as_error(self, input_index):
         return {"input_index": input_index, "error": type(self).__name__,
-                "message": str(self), "worker": dict(self.details)}
+                "message": str(self), "worker": dict(self.details),
+                "code": "DOCUMENT_EXTRACTION_WORKER_EXITED", "stage": "worker", "retryable": True}
 
 
 def worker_main(connection, values, cpus):
@@ -51,6 +53,7 @@ def worker_main(connection, values, cpus):
     log.addHandler(handler)
     log.setLevel(logging.INFO)
     log.propagate = False
+    boot_started = time.monotonic()
     settings = Settings.model_validate(values)
     if cpus:
         os.sched_setaffinity(0, cpus)
@@ -68,12 +71,16 @@ def worker_main(connection, values, cpus):
             raise RuntimeError("GPU-enabled dependencies are not allowed in this CPU image")
         began = time.monotonic()
         adapter = Adapter(settings)
+        loaded_at = time.monotonic()
         if settings.warmup:
             with tempfile.TemporaryDirectory(prefix="docling-warm-", dir=settings.temp_dir) as directory:
                 adapter.warm(Path(directory))
         connection.send({"ready": True, "pid": os.getpid(), "threads": settings.threads,
             "inter_op_threads": torch.get_num_interop_threads(), "affinity": sorted(os.sched_getaffinity(0)),
             "warmup": settings.warmup, "load_seconds": time.monotonic() - began, "provider": "cpu",
+            "import_seconds": began - boot_started, "initialization_seconds": loaded_at - began,
+            "warmup_seconds": time.monotonic() - loaded_at if settings.warmup else 0.0,
+            "startup_seconds": time.monotonic() - boot_started,
             "architecture": platform.machine(), "cpu_capability": torch.backends.cpu.get_cpu_capability(),
             "precision": settings.precision, "quantized": adapter.quantized,
             "versions": {p: version(p) for p in ("docling", "torch", "onnxruntime", "pypdfium2")}})
@@ -89,7 +96,7 @@ def worker_main(connection, values, cpus):
                 target = Path(task["directory"]) / "result.json"
                 encoded = orjson.dumps(output, option=orjson.OPT_SERIALIZE_NUMPY)
                 if len(encoded) > settings.max_result_bytes:
-                    raise ValueError("Chunk result exceeds DOCLING_MAX_RESULT_BYTES")
+                    raise FileFailure("LIMIT_EXCEEDED")
                 target.write_bytes(encoded)
                 connection.send({"result_path": str(target)})
                 log.info("CPU worker completed job_id=%s input_index=%s pid=%s pages=%s-%s",
@@ -98,7 +105,7 @@ def worker_main(connection, values, cpus):
                 log.exception("Parse worker failed (%s) job_id=%s input_index=%s pid=%s pages=%s-%s",
                               type(error).__name__, task.get("job_id"), task.get("input_index"),
                               os.getpid(), task.get("start"), task.get("end"))
-                connection.send({"error": type(error).__name__, "message": "Document conversion failed"})
+                connection.send(conversion_failure(error).wire())
     except (EOFError, BrokenPipeError):
         pass
     except Exception as error:
@@ -168,6 +175,7 @@ class WorkerPool:
         slot.update(process=None, connection=None)
 
     async def start(self):
+        began = time.monotonic()
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -176,6 +184,8 @@ class WorkerPool:
             await self.close()
             raise
         self.runners = [asyncio.create_task(self._run(i), name=f"parse-worker-{i}") for i in range(len(self.slots))]
+        logging.getLogger("uvicorn.error").info("CPU pool ready workers=%s startup_seconds=%.3f",
++                                                len(self.slots), time.monotonic() - began)
 
     async def execute(self, task, cancelled):
         if self.stopping or cancelled.is_set():
@@ -228,7 +238,14 @@ class WorkerPool:
                 else:
                     message = received.result()
                     if "error" in message:
-                        raise RuntimeError(message["message"])
+                        failure = FileFailure.from_worker(message)
+                        # These two codes are emitted only at a safe input or
+                        # completed-result boundary. The initialized models
+                        # remain usable; ambiguous conversion failures still reset.
+                        replace = failure.kind not in {"INPUT_INVALID", "LIMIT_EXCEEDED"}
+                        if not work.future.done():
+                            work.future.set_exception(failure)
+                        continue
                     output = orjson.loads(await asyncio.to_thread(Path(message["result_path"]).read_bytes))
                     if "metrics" in output:
                         output["metrics"]["queue_seconds"] = queue_seconds

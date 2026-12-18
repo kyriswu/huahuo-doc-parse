@@ -18,6 +18,7 @@ from starlette.datastructures import UploadFile
 from .adapter import MIMES
 from .callbacks import destination
 from .config import ParseOptions
+from .errors import FileFailure
 from .presentation import count_slides
 
 pdf_lock = threading.Lock()
@@ -74,6 +75,17 @@ def inspect_document(path, suffix, settings):
     if not 1 <= count <= settings.max_pages:
         raise ValueError("Input page count is empty or exceeds DOCLING_MAX_PAGES")
     return count
+
+
+def validate_office_metadata(path):
+    """Verify the mandatory OPC metadata without decompressing untrusted parts."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = {name.casefold() for name in archive.namelist()}
+            if not {"[content_types].xml", "_rels/.rels"}.issubset(names):
+                raise FileFailure("INPUT_INVALID")
+    except zipfile.BadZipFile:
+        raise FileFailure("INPUT_INVALID") from None
 
 
 def suffix_for(name, mime):

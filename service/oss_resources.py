@@ -13,6 +13,8 @@ from pathlib import Path
 
 import oss2
 
+from .errors import FileFailure, ResourceIdentityError
+
 
 def resource_uuid(source, run, mime, digest):
     name = json.dumps(["resource-v1", mime, digest], separators=(",", ":"))
@@ -66,7 +68,7 @@ class ResourceStore:
     def verify_existing(self, key, digest, length, mime):
         head = self.bucket.head_object(key)
         if head.content_length != length or head.headers.get("Content-Type", head.headers.get("content-type")) != mime:
-            raise RuntimeError("Existing OSS object does not match resource metadata")
+            raise FileFailure("RESOURCE_INTEGRITY_FAILED")
         # Verify actual stored bytes, not only a caller-controlled metadata hash.
         obj = self.bucket.get_object(key)
         actual, size = hashlib.sha256(), 0
@@ -77,9 +79,9 @@ class ResourceStore:
             actual.update(chunk)
             size += len(chunk)
             if size > length:
-                raise RuntimeError("Existing OSS object is larger than expected")
+                raise FileFailure("RESOURCE_INTEGRITY_FAILED")
         if size != length or actual.hexdigest() != digest:
-            raise RuntimeError("Existing OSS object failed SHA256 content verification")
+            raise FileFailure("RESOURCE_INTEGRITY_FAILED")
         return head.etag
 
     def upload(self, metadata, data):
@@ -90,9 +92,9 @@ class ResourceStore:
         digest = hashlib.sha256(data).hexdigest()
         mime = metadata["mime_type"]
         if not data or digest != metadata["sha256"] or any(c in mime for c in "\r\n"):
-            raise ValueError("Invalid resource bytes or content type")
+            raise ResourceIdentityError("Invalid resource bytes or content type")
         if resource != resource_uuid(source, run, mime, digest):
-            raise ValueError("Resource UUID does not match the documented mapping")
+            raise ResourceIdentityError("Resource UUID does not match the documented mapping")
         key = self.prefix + "/" + resource
         headers = {
             "Content-Type": mime, "Content-MD5": oss2.utils.content_md5(data),

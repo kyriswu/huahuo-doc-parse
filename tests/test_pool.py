@@ -52,6 +52,10 @@ def worker(connection, settings, cpus):
             os._exit(7)
         if task.get("kill"):
             os.kill(os.getpid(), signal.SIGKILL)
+        if task.get("invalid"):
+            connection.send({"error": "ValueError", "code": "DOCUMENT_EXTRACTION_INPUT_INVALID",
+                             "message": "Input document is invalid", "retryable": False, "stage": "input"})
+            continue
         time.sleep(task.get("delay", 0))
         directory = Path(task["directory"])
         directory.mkdir(parents=True, exist_ok=True)
@@ -72,6 +76,21 @@ async def wait_replacement(pool, previous):
             return
         await asyncio.sleep(.02)
     raise AssertionError("Worker was not replaced")
+
+
+async def test_known_input_rejection_keeps_the_warm_worker_and_preserves_its_code(tmp_path):
+    pool = WorkerPool(configured(tmp_path), target=worker)
+    await pool.start()
+    try:
+        pid = pool.slots[0]["info"]["pid"]
+        with pytest.raises(RuntimeError) as raised:
+            await pool.execute({"invalid": True}, asyncio.Event())
+        assert raised.value.code == "DOCUMENT_EXTRACTION_INPUT_INVALID"
+        assert pool.health()["ready"]
+        result = await pool.execute({"directory": str(tmp_path / "good")}, asyncio.Event())
+        assert result["pid"] == pid
+    finally:
+        await pool.close()
 
 
 async def test_worker_timeout_is_replaced_and_next_work_succeeds(tmp_path):
