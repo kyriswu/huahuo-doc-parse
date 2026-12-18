@@ -73,6 +73,78 @@ def submit(client, body=None):
     return response.json()["job_id"]
 
 
+def test_incomplete_office_is_an_indexed_permanent_error_without_converting_it(tmp_path):
+    import base64
+    import io
+    from zipfile import ZipFile
+
+    data = io.BytesIO()
+    with ZipFile(data, "w") as archive:
+        archive.writestr("[Content_Types].xml", "fixture")
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=FakePool)) as client:
+        body = {"inputs": [{"data_base64": base64.b64encode(data.getvalue()).decode(), "filename": "bad.docx"},
+                           {"text": "Other input survives"}], "file_contexts": [CONTEXT, CONTEXT]}
+        job = submit(client, body)
+        assert wait_state(client, job)["state"] == "completed"
+        result = client.get(f"/jobs/{job}/result").json()["result"]
+        assert result["results"][0]["input_index"] == 1
+        assert result["errors"][0] == {"input_index": 0, "error": "ValueError",
+            "code": "DOCUMENT_EXTRACTION_INPUT_INVALID", "stage": "input", "retryable": False,
+            "message": "Input document is invalid"}
+        assert client.get(f"/jobs/{job}/result").status_code == 410
+
+
+def test_unknown_conversion_exception_is_safe_retryable_and_file_scoped(tmp_path):
+    class FailingPool(FakePool):
+        async def execute(self, task, cancelled):
+            if Path(task["path"]).read_text() == "BAD":
+                raise ValueError("SECRET RAW PROVIDER TEXT")
+            return await super().execute(task, cancelled)
+
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=FailingPool)) as client:
+        response = client.post("/extract", json={"inputs": [{"text": "BAD"}, {"text": "good"}],
+                                              "file_contexts": [CONTEXT, CONTEXT]})
+        result = response.json()
+        assert result["summary"]["results"] == 1 and result["summary"]["errors"] == 1
+        assert result["errors"][0]["code"] == "DOCUMENT_EXTRACTION_CONVERSION_FAILED"
+        assert result["errors"][0]["retryable"] is True
+        assert "SECRET" not in response.text
+
+
+@pytest.mark.parametrize("integrity", [False, True])
+def test_storage_failure_has_its_own_classification_and_publishes_no_result(tmp_path, integrity):
+    import hashlib
+
+    class AssetPool(FakePool):
+        async def execute(self, task, cancelled):
+            result = await super().execute(task, cancelled)
+            image = Path(task["path"]).with_suffix(".jpg")
+            image.write_bytes(b"fixture image")
+            result["pages"][0]["assets"] = [{"path": str(image), "token": "unused",
+                "sha256": hashlib.sha256(image.read_bytes()).hexdigest(), "mime_type": "image/jpeg",
+                "format": "jpeg", "page_number": 1, "image_index": 0}]
+            return result
+
+    class FailingStore:
+        def upload(self, metadata, data):
+            if integrity:
+                return {"resource_id": "wrong", "sha256": metadata["sha256"]}
+            raise RuntimeError("PRIVATE PROVIDER DETAIL")
+
+    with TestClient(create_app(settings_for(tmp_path), pool_factory=AssetPool, store=FailingStore())) as client:
+        job = submit(client)
+        assert wait_state(client, job)["state"] == "completed"
+        response = client.get(f"/jobs/{job}/result")
+        result = response.json()["result"]
+        expected = "RESOURCE_INTEGRITY_FAILED" if integrity else "STORAGE_FAILED"
+        assert result["results"] == []
+        assert result["errors"][0]["code"] == "DOCUMENT_EXTRACTION_" + expected
+        assert result["errors"][0]["stage"] == "storage"
+        assert result["errors"][0]["retryable"] is not integrity
+        assert "PRIVATE" not in response.text
+        assert client.get(f"/jobs/{job}/result").status_code == 410
+
+
 def test_sync_and_ordered_batch(client):
     body = {"inputs": [{"text": "第一份"}, {"text": "second"}], "file_contexts": [CONTEXT, CONTEXT]}
     response = client.post("/extract", json=body)

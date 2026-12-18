@@ -187,3 +187,21 @@ result.results[i].metadata.additional.metrics
 可通过请求配置 `{"native_fast_path":true}` 试用 PDF 原生文字快路径。它只处理能直接提取普通单栏文本的页面，其他页继续使用 Docling。选页和图片导出沿用同一个接口。
 
 当 Docling 定位到公式却无法生成表达式时，Markdown 会在原位置显示 `[Unresolved formula]` 和可用的原始字符，`processing_warnings` 提供页码和已有坐标。专用公式识别需要独立的模型，本服务仍将其列为能力缺口。
+
+
+### 文件级错误与冷启动诊断
+
+异步批次 `completed` 表示结果已结算；每个 `input_index` 仍须检查 `results` 或 `errors`。文件错误保留原有 `error`、`message` 并提供稳定的 `code`、`stage`、`retryable`：
+
+| code（前缀 `DOCUMENT_EXTRACTION_`） | stage | retryable |
+|---|---|---|
+| `INPUT_INVALID` | input | false |
+| `LIMIT_EXCEEDED` | limit | false |
+| `CONVERSION_FAILED` / `IO_FAILED` | conversion | true |
+| `WORKER_EXITED` / `WORKER_TIMEOUT` | worker | true |
+| `STORAGE_FAILED` | storage | true |
+| `RESOURCE_INTEGRITY_FAILED` | storage | false |
+
+未明确判断为输入错误的转换异常保留重试能力。确定性输入拒绝和已完成解析后的结果大小限制无需重新启动 CPU 进程。存储完整性检查失败不返回未确认的图片结果。任务领取、ACK、回调与结果消费继续使用既有协议。
+
+`/health` 中的 worker 启动信息增加 `import_seconds`、`initialization_seconds`、`warmup_seconds` 和 `startup_seconds`。`CPU pool ready` 日志给出从创建进程池到全部可用的耗时，用于与 ACK 节点分配、容器启动和 Server 就绪观察的时间戳对照。

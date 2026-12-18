@@ -18,6 +18,8 @@ from .adapter import MIMES
 from .callbacks import post_pinned
 from .config import ParseOptions
 from .pool import WorkerProcessExited
+from .errors import FileFailure, conversion_failure
+from .inputs import validate_office_metadata
 
 log = logging.getLogger("uvicorn.error")
 
@@ -149,11 +151,13 @@ class JobManager:
         began = time.perf_counter()
         options = job.options
         total_pages = source["page_count"]
+        if source["suffix"] in {".docx", ".xlsx", ".pptx"}:
+            await asyncio.to_thread(validate_office_metadata, source["path"])
         first, last = options.page_range or (1, total_pages)
         if source["suffix"] != ".pdf" and options.page_range:
-            raise ValueError("page_range is supported only for PDF inputs")
+            raise FileFailure("INPUT_INVALID", "page_range is supported only for PDF inputs")
         if last > total_pages:
-            raise ValueError("page_range exceeds the input's page count")
+            raise FileFailure("INPUT_INVALID", "page_range exceeds the input's page count")
         ranges = [(a, min(last, a + self.settings.chunk_pages - 1)) for a in range(first, last + 1, self.settings.chunk_pages)] if source["suffix"] == ".pdf" else [(first, last)]
         pending, outputs = set(), []
         stop = asyncio.Event()
@@ -190,7 +194,12 @@ class JobManager:
             if expected is not None and [p["page_number"] for p in pages] != expected:
                 raise RuntimeError("Parsed page set does not match the requested range")
             publish_began = time.perf_counter()
-            images, uploaded = await self._publish_pages(pages, context, source["name"])
+            try:
+                images, uploaded = await self._publish_pages(pages, context, source["name"])
+            except FileFailure:
+                raise
+            except Exception as error:
+                raise FileFailure("STORAGE_FAILED") from error
             publish_wall_seconds = time.perf_counter() - publish_began if images else 0.0
             tables = [table for page in pages for table in page["tables"]]
             if source["suffix"] in {".md", ".txt"}:
@@ -255,14 +264,18 @@ class JobManager:
                         return value, None
                     except WorkerProcessExited as error:
                         return None, error.as_error(index)
-                    except (ValueError, RuntimeError, OSError, TimeoutError) as error:
-                        return None, {"input_index": index, "error": type(error).__name__, "message": str(error) if isinstance(error, (ValueError, TimeoutError)) else "Document conversion or confirmed resource upload failed"}
+                    except Exception as error:
+                        failure = conversion_failure(error)
+                        log.warning("Document file failed job_id=%s input_index=%s code=%s stage=%s",
+                                    job.id, index, failure.code, failure.stage)
+                        return None, failure.as_error(index)
 
                 values = await asyncio.gather(*(one(i) for i in range(len(job.files))))
                 job.result = batch_result(len(job.files), [value for value, _ in values if value is not None],
                                           [error for _, error in values if error is not None])
                 if len(orjson.dumps(job.result)) > self.settings.max_result_bytes:
-                    raise ValueError("Batch result exceeds DOCLING_MAX_RESULT_BYTES")
+                    failure = FileFailure("LIMIT_EXCEEDED")
+                    job.result = batch_result(len(job.files), errors=[failure.as_error(i) for i in range(len(job.files))])
                 job.state = "completed"
         except asyncio.CancelledError:
             job.cancelled.set()
