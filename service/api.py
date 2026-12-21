@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import shutil
 import tempfile
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -154,19 +155,56 @@ def create_app(settings=None, pool_factory=WorkerPool, store=None):
                 "ocr_dpi": settings.ocr_dpi, "precision": settings.precision, "storage": settings.storage,
                 "job_owner": "single_instance", "restart_persistent_jobs": False}
 
-    async def submit(request, asynchronous):
+    def validate_submission(job_id, submit_before):
+        try:
+            if str(uuid.UUID(job_id)) != job_id or submit_before > time.time_ns() // 1_000_000 + 300_000:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(400, "Invalid submission identity or deadline") from None
+
+    def submission_status(job_id, submit_before):
+        job = manager().get(job_id)
+        if job is not None:
+            return JsonResponse(job.status(), headers={"Cache-Control": "no-store"})
+        # After this deadline even an upload already in flight cannot create a job.
+        if submit_before <= time.time_ns() // 1_000_000:
+            state, code = "submission_expired", 410
+        elif job_id in manager().submitting:
+            state, code = "submitting", 202
+        else:
+            state, code = "missing", 404
+        return JsonResponse({"job_id": job_id, "state": state}, status_code=code,
+                            headers={"Cache-Control": "no-store"})
+
+    async def submit(request, asynchronous, job_id=None, submit_before=None):
+        if job_id is not None:
+            status = submission_status(job_id, submit_before)
+            if status.status_code == 200:
+                return JsonResponse({"job_id": job_id}, status_code=202, headers={"Location": "/jobs/" + job_id})
+            if status.status_code != 404:
+                return status
         try:
             manager().reserve()
         except AdmissionFull:
             raise HTTPException(429, "Extraction admission or retained-result capacity is full", headers={"Retry-After": "5"}) from None
-        directory = Path(tempfile.mkdtemp(prefix="job-", dir=settings.temp_dir))
+        if job_id is not None:
+            manager().submitting.add(job_id)
+        directory = None
+        job = None
         try:
+            directory = Path(tempfile.mkdtemp(prefix="job-", dir=settings.temp_dir))
             files, contexts, options, target = await parse_request(request, settings, directory, asynchronous)
-            job = manager().submit(directory, files, contexts, options, target)
-        except BaseException:
-            manager().release()
-            await asyncio.to_thread(shutil.rmtree, directory, True)
-            raise
+            # There is no await between this fence and publishing the job to GET.
+            if job_id is not None and submit_before <= time.time_ns() // 1_000_000:
+                return submission_status(job_id, submit_before)
+            job = manager().submit(directory, files, contexts, options, target, job_id, submit_before)
+        finally:
+            if job_id is not None:
+                manager().submitting.discard(job_id)
+            if job is None:
+                manager().release()
+                if directory is not None:
+                    await asyncio.to_thread(shutil.rmtree, directory, True)
         if asynchronous:
             return JsonResponse({"job_id": job.id}, status_code=202, headers={"Location": "/jobs/" + job.id})
         await job.done.wait()
@@ -180,9 +218,17 @@ def create_app(settings=None, pool_factory=WorkerPool, store=None):
     async def extract_async(request: Request):
         return await submit(request, True)
 
+    @app.put("/jobs/{job_id}", status_code=202, openapi_extra=body_schema(True))
+    async def submit_identified(job_id: str, submit_before: int, request: Request):
+        validate_submission(job_id, submit_before)
+        return await submit(request, True, job_id, submit_before)
+
     @app.get("/jobs/{job_id}")
     @app.head("/jobs/{job_id}", include_in_schema=False)
-    async def status(job_id: str):
+    async def status(job_id: str, submit_before: int | None = None):
+        if submit_before is not None:
+            validate_submission(job_id, submit_before)
+            return submission_status(job_id, submit_before)
         return JsonResponse(find_job(job_id).status(), headers={"Cache-Control": "no-store"})
 
     @app.get("/jobs/{job_id}/result", responses={404: {"description": "Unknown job"}, 409: {"description": "Pending"}, 410: {"description": "Consumed"}})
