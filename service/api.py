@@ -69,6 +69,19 @@ class BodyLimit:
         await self.app(scope, limited_receive, send)
 
 
+class PodIdentity:
+    def __init__(self, app, pod_uid):
+        self.app = app
+        self.pod_uid = str(pod_uid).encode() if pod_uid is not None else None
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            expected = dict(scope.get("headers", [])).get(b"x-docling-pod-uid")
+            if expected is not None and expected != self.pod_uid:
+                return await JsonResponse({"detail": "Docling pod changed"}, status_code=412)(scope, receive, send)
+        await self.app(scope, receive, send)
+
+
 def create_app(settings=None, pool_factory=WorkerPool, store=None):
     settings = settings or Settings()
 
@@ -98,6 +111,7 @@ def create_app(settings=None, pool_factory=WorkerPool, store=None):
     app = FastAPI(title="Docling CPU native-first extraction", version="1.0.0",
                   default_response_class=JsonResponse, lifespan=lifespan)
     app.add_middleware(BodyLimit, maximum=settings.max_request_bytes)
+    app.add_middleware(PodIdentity, pod_uid=settings.pod_uid)
 
     multipart = {"type": "object", "required": ["files", "file_contexts"], "properties": {
         "files": {"type": "array", "items": {"type": "string", "format": "binary"}},
@@ -143,6 +157,8 @@ def create_app(settings=None, pool_factory=WorkerPool, store=None):
     @app.get("/ready")
     async def ready():
         status = app.state.pool.health()
+        if settings.pod_uid is not None:
+            status = {**status, "pod_uid": str(settings.pod_uid), "node_name": settings.node_name}
         return JsonResponse(status, status_code=200 if status["ready"] else 503)
 
     @app.get("/info")
