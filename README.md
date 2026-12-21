@@ -61,6 +61,11 @@ curl --noproxy '*' http://127.0.0.1:18127/extract-async \
 
 收到 HTTP 202 后保留 `job_id`，查询 `/jobs/{job_id}`。完成后从
 `/jobs/{job_id}/result` 领取一次完整结果，并检查文件级错误。
+
+内部调度器可在提交前生成 UUID，并调用 `PUT /jobs/{job_id}?submit_before=<Unix 毫秒时间戳>`。
+重复提交同一未过期的 ID 不会再次执行解析。连接中断后，使用相同参数查询
+`GET /jobs/{job_id}`，可区分已接收、上传中、尚未接收和提交已过期。
+只有返回该 ID 的 `410 submission_expired` 才证明迟到的上传也无法再启动解析。
 这些示例 UUID 仅用于说明，新解析应使用新的 `parse_run_id`。
 
 ## 验证和边界

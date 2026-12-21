@@ -57,6 +57,7 @@ class Job:
     callback: dict = field(default_factory=lambda: {"state": "not_requested", "attempts": 0})
     task: asyncio.Task | None = None
     delivery: asyncio.Task | None = None
+    submit_before: int | None = None
 
     def status(self):
         return {"job_id": self.id, "state": self.state, "result_state": self.result_state,
@@ -73,6 +74,7 @@ class JobManager:
     def __init__(self, settings, pool, publisher):
         self.settings, self.pool, self.publisher = settings, pool, publisher
         self.jobs = {}
+        self.submitting: set[str] = set()
         self.reservations = 0
         self.active = asyncio.Semaphore(settings.max_active_jobs)
         self.callbacks = asyncio.Semaphore(settings.callback_concurrency)
@@ -81,7 +83,8 @@ class JobManager:
 
     def prune(self):
         expired = [key for key, job in self.jobs.items() if job.consumed_at is not None and
-                   time.monotonic() - job.consumed_at >= self.settings.receipt_ttl_seconds]
+                   time.monotonic() - job.consumed_at >= self.settings.receipt_ttl_seconds and
+                   (job.submit_before is None or time.time_ns() // 1_000_000 >= job.submit_before)]
         for key in expired:
             del self.jobs[key]
 
@@ -96,8 +99,9 @@ class JobManager:
     def release(self):
         self.reservations -= 1
 
-    def submit(self, directory, files, contexts, options, target=None):
-        job = Job(str(uuid.uuid4()), directory, files, contexts, options, target)
+    def submit(self, directory, files, contexts, options, target=None, job_id=None, submit_before=None):
+        job = Job(job_id or str(uuid.uuid4()), directory, files, contexts, options, target,
+                  submit_before=submit_before)
         if target:
             job.callback["state"] = "pending"
         self.jobs[job.id] = job

@@ -3,6 +3,7 @@ import json
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -339,6 +340,60 @@ def test_unconsumed_results_have_no_ttl_and_apply_backpressure(tmp_path):
         assert other != job
         time.sleep(.15)
         assert client.get(f"/jobs/{job}").status_code == 404
+
+
+def test_identified_submission_is_queryable_and_idempotent(tmp_path):
+    with TestClient(create_app(settings_for(tmp_path, max_jobs=1, receipt_ttl_seconds=.1), pool_factory=FakePool)) as client:
+        job = str(uuid.uuid4())
+        path = f"/jobs/{job}?submit_before={time.time_ns() // 1_000_000 + 120_000}"
+        assert client.get(path).json() == {"job_id": job, "state": "missing"}
+        assert client.put(path, json=payload("first")).json() == {"job_id": job}
+        # A lost receipt can be found without uploading the document again.
+        assert client.get(path).json()["job_id"] == job
+        assert client.put(path, json=payload("second")).json() == {"job_id": job}
+        wait_state(client, job)
+        result = client.get(f"/jobs/{job}/result").json()["result"]
+        assert result["results"][0]["content"].strip() == "first"
+        time.sleep(.15)
+        assert client.put(path, json=payload("third")).json() == {"job_id": job}
+        assert client.get(path).json()["result_state"] == "consumed"
+        assert client.app.state.manager.reservations == 0
+
+
+def test_expired_submission_cannot_accept_a_delayed_upload(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from service import api
+
+    entered, proceed = threading.Event(), threading.Event()
+    real_parse = api.parse_request
+    clock = time.time_ns() // 1_000_000
+
+    async def delayed_parse(*args):
+        entered.set()
+        assert await asyncio.to_thread(proceed.wait, 4)
+        return await real_parse(*args)
+
+    monkeypatch.setattr(api, "parse_request", delayed_parse)
+    monkeypatch.setattr(api, "time", SimpleNamespace(time_ns=lambda: clock * 1_000_000))
+    with TestClient(create_app(settings_for(tmp_path, max_jobs=1), pool_factory=FakePool)) as client:
+        job = str(uuid.uuid4())
+        path = f"/jobs/{job}?submit_before={clock + 120_000}"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            first = executor.submit(client.put, path, json=payload())
+            try:
+                assert entered.wait(4)
+                assert client.get(path).status_code == 202
+                assert client.put(path, json=payload()).json() == {"job_id": job, "state": "submitting"}
+                clock += 120_001
+                assert client.get(path).status_code == 410
+            finally:
+                proceed.set()
+            assert first.result(timeout=4).status_code == 410
+        assert client.put(path, json=payload()).status_code == 410
+        assert client.get(path).json() == {"job_id": job, "state": "submission_expired"}
+        assert not client.app.state.manager.jobs
+        assert not client.app.state.manager.submitting
+        assert client.app.state.manager.reservations == 0
 
 
 def test_request_size_limit(tmp_path):
