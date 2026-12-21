@@ -5,6 +5,7 @@ import math
 import os
 from pathlib import Path
 from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -51,6 +52,8 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="DOCLING_", extra="ignore")
     host: str = "0.0.0.0"
     port: int = Field(default=8000, ge=1, le=65535)
+    pod_uid: UUID | None = None
+    node_name: str | None = Field(default=None, min_length=1, max_length=253)
     model_dir: Path = Path("models")
     data_dir: Path = Path("var")
     temp_dir: Path = Path("var/tmp")
@@ -88,6 +91,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def size_workers(self):
+        if (self.pod_uid is None) != (self.node_name is None):
+            raise ValueError("DOCLING_POD_UID and DOCLING_NODE_NAME must be configured together")
         capacity = cpu_capacity()
         if self.threads == 0:
             self.threads = min(2, capacity)

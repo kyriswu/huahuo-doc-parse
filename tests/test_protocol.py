@@ -74,6 +74,29 @@ def submit(client, body=None):
     return response.json()["job_id"]
 
 
+def test_pod_identity_fences_submission_and_observation_after_replacement(tmp_path):
+    pod_uid = str(uuid.uuid4())
+    with TestClient(create_app(settings_for(tmp_path, pod_uid=pod_uid, node_name="cn-beijing.10.0.0.1"),
+                               pool_factory=FakePool)) as client:
+        ready = client.get("/ready").json()
+        assert ready["pod_uid"] == pod_uid
+        assert ready["node_name"] == "cn-beijing.10.0.0.1"
+        old = {"X-Docling-Pod-UID": str(uuid.uuid4())}
+        current = {"X-Docling-Pod-UID": pod_uid}
+        job = str(uuid.uuid4())
+        path = f"/jobs/{job}"
+        deadline = int(time.time() * 1000) + 30_000
+        assert client.put(path, params={"submit_before": deadline}, json=payload(), headers=old).status_code == 412
+        assert client.get(path, params={"submit_before": deadline}, headers=current).status_code == 404
+        assert client.get(path, params={"submit_before": deadline - 60_000}, headers=old).status_code == 412
+        assert client.post("/extract-async", json=payload(), headers=old).status_code == 412
+        assert client.put(path, params={"submit_before": deadline}, json=payload(), headers=current).status_code == 202
+        wait_state(client, job)
+        assert client.get(path + "/result", headers=old).status_code == 412
+        assert client.get(path + "/result", headers=current).status_code == 200
+        assert client.get("/jobs/" + submit(client)).status_code == 200
+
+
 def test_incomplete_office_is_an_indexed_permanent_error_without_converting_it(tmp_path):
     import base64
     import io
